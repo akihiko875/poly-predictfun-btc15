@@ -1,0 +1,157 @@
+from decimal import Decimal
+
+from live import MAX_SHARES, evaluate_taker_side, window_winner
+
+D = Decimal
+
+DEFAULTS = dict(
+    fee_rate_bps=200,
+    min_edge=D("0.02"),
+    bankroll=D("100"),
+    kelly_multiplier=D("0.5"),
+    max_notional_per_order=D("5.00"),
+    remaining_window_notional=D("20.00"),
+    remaining_daily_notional=D("200.00"),
+)
+
+
+def evaluate(**overrides):
+    kwargs = dict(
+        outcome="up",
+        p_model=0.60,
+        ask=D("0.50"),
+        ask_size=D("1000"),
+        **DEFAULTS,
+    )
+    kwargs.update(overrides)
+    return evaluate_taker_side(**kwargs)
+
+
+def test_no_ask_blocks():
+    decision = evaluate(ask=None, ask_size=None)
+    assert not decision.fire
+    assert decision.reason == "no_ask"
+
+
+def test_edge_math_and_fire():
+    # fee = 200bps * min(0.50, 0.50) = 0.01 per share; cost = 0.51; edge = 0.09.
+    decision = evaluate()
+    assert decision.fire
+    assert decision.fee_per_share == D("0.01")
+    assert decision.cost_per_share == D("0.51")
+    assert decision.edge == D("0.09")
+    # Kelly = 0.09/0.49; budget = min(100*0.5*kelly, 5.00, ...) = 5.00;
+    # shares = floor(5.00/0.51, 0.01) = 9.80.
+    assert decision.shares == D("9.80")
+    assert decision.notional == D("4.9980")
+
+
+def test_below_min_edge_blocks():
+    decision = evaluate(p_model=0.525)  # edge = 0.525 - 0.51 = 0.015 < 0.02
+    assert not decision.fire
+    assert decision.reason == "below_min_edge"
+    assert decision.edge == D("0.015")
+
+
+def test_fee_uses_min_price_side():
+    # ask 0.90: fee = 0.02 * min(0.90, 0.10) = 0.002; cost = 0.902.
+    decision = evaluate(p_model=0.95, ask=D("0.90"))
+    assert decision.fire
+    assert decision.fee_per_share == D("0.002")
+    assert decision.cost_per_share == D("0.902")
+
+
+def test_kelly_budget_caps_before_max_notional():
+    # Small edge: kelly = 0.03/0.49, bankroll*mult*kelly ~= 3.06 < 5.00 cap.
+    decision = evaluate(p_model=0.54)
+    assert decision.fire
+    expected_budget = D("100") * D("0.5") * (D("0.03") / D("0.49"))
+    expected_shares = (expected_budget / D("0.51")).quantize(D("0.01"), rounding="ROUND_FLOOR")
+    assert decision.shares == expected_shares
+
+
+def test_ask_size_caps_shares():
+    decision = evaluate(ask_size=D("3.5"))
+    assert decision.fire
+    assert decision.shares == D("3.50")
+
+
+def test_window_exposure_caps_budget():
+    decision = evaluate(remaining_window_notional=D("1.02"))
+    assert decision.fire
+    assert decision.shares == D("2.00")  # 1.02 / 0.51
+
+
+def test_exhausted_exposure_blocks():
+    decision = evaluate(remaining_window_notional=D("0"))
+    assert not decision.fire
+    assert decision.reason == "exposure_exhausted"
+    negative = evaluate(remaining_daily_notional=D("-5"))
+    assert not negative.fire
+    assert negative.reason == "exposure_exhausted"
+
+
+def test_tiny_budget_blocks_below_min_value():
+    # 0.004 USD of window budget left cannot fund the ~0.90 USD venue minimum.
+    decision = evaluate(remaining_window_notional=D("0.004"))
+    assert not decision.fire
+    assert decision.reason == "below_min_order_value"
+
+
+def test_small_edge_bumps_up_to_min_order_value():
+    # Kelly wants a sub-dollar bet, but the venue floor forces >= 0.90 USD.
+    decision = evaluate(bankroll=D("1"), kelly_multiplier=D("0.01"), p_model=0.55)
+    assert decision.fire
+    assert decision.notional >= D("0.90")
+    # cost = 0.51; smallest 0.01-grid share lot clearing 0.90 is 1.77.
+    assert decision.shares == D("1.77")
+
+
+def test_thin_ask_cannot_meet_min_value_blocks():
+    # Only 0.5 shares offered: 0.5 * 0.51 = 0.255 USD < 0.90, so no taker fill.
+    decision = evaluate(ask_size=D("0.5"))
+    assert not decision.fire
+    assert decision.reason == "below_min_order_value"
+
+
+def test_min_order_value_configurable_off():
+    # With the floor set to 0, tiny Kelly sizing is allowed again.
+    decision = evaluate(
+        bankroll=D("1"), kelly_multiplier=D("0.01"), p_model=0.55, min_order_value=D("0")
+    )
+    assert decision.fire
+    assert decision.shares == D("0.01")
+
+
+def test_shares_capped_at_grid_maximum():
+    decision = evaluate(
+        p_model=0.99,
+        ask=D("0.01"),
+        bankroll=D("100000"),
+        kelly_multiplier=D("1"),
+        max_notional_per_order=D("100000"),
+        remaining_window_notional=D("100000"),
+        remaining_daily_notional=D("100000"),
+    )
+    assert decision.fire
+    assert decision.shares <= MAX_SHARES
+
+
+def test_extreme_asks_block():
+    assert not evaluate(ask=D("1.00")).fire
+    assert not evaluate(ask=D("0")).fire
+    assert evaluate(ask=D("0.99"), p_model=0.999).reason != "ask_out_of_range"
+
+
+def test_down_side_uses_same_math():
+    decision = evaluate(outcome="down", p_model=0.60, ask=D("0.35"))
+    # fee = 0.02 * min(0.35, 0.65) = 0.007; cost = 0.357; edge = 0.243.
+    assert decision.fire
+    assert decision.cost_per_share == D("0.357")
+    assert decision.edge == D("0.243")
+
+
+def test_window_winner_tie_goes_down():
+    assert window_winner(D("100000"), D("100001")) == "up"
+    assert window_winner(D("100000"), D("99999")) == "down"
+    assert window_winner(D("100000"), D("100000")) == "down"

@@ -1,0 +1,6 @@
+aiohttp>=3.9.0
+websockets>=12.0
+PyYAML>=6.0.1
+pytest>=8.0.0
+eth-account>=0.13.0
+predict-sdk>=0.0.20  # Predict Account (Kernel smart-wallet) order signing

@@ -1,0 +1,836 @@
+"""Binance-fed model-taker bot for predict.fun BTC 15-minute up/down markets.
+
+Strategy (reverse-engineered from the stalked wallet's taker leg):
+- Subscribe to the Binance BTC/USDT book mid in real time (the same source
+  Chainlink uses to resolve these markets).
+- Price each window with zero-drift Brownian motion:
+      p_up = Phi( ln(S_now / S_start) / (sigma * sqrt(remaining_sec)) )
+- When model probability minus the resting ask exceeds taker fee + margin,
+  sweep the stale quote with a fill-or-kill LIMIT buy.
+- Size Kelly-style: notional ~ bankroll * kelly_multiplier * (p - cost)/(1 - cost),
+  capped per order / per window / per day and by the visible ask size.
+- No exit leg: positions ride to window settlement (matching the reference
+  wallet, which sold in fewer than 2% of its fills).
+
+Everything predict.fun-specific (auth, EIP-712 signing, order payloads,
+market discovery) is reused from bot.py. Dry-run is the default; live
+submission needs BOTH `dry_run: false` in the config AND --submit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import time
+from dataclasses import dataclass, field
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import yaml
+
+import bot
+import predict_account as pa
+from binance_feed import BinanceFeed, FeedSnapshot
+from model import EwmaVolEstimator, prob_close_above_open
+from bot import CENT, D
+
+MIN_SHARES = Decimal("0.01")
+# predict.fun quantities keep 5 significant wei digits; on a 0.01-share grid
+# anything below 1000 shares is representable, so cap there.
+MAX_SHARES = Decimal("999.99")
+
+
+# --- configuration -------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LiveParams:
+    binance_symbol: str
+    binance_ws_url: str
+    max_feed_age_sec: float
+    vol_half_life_sec: float
+    vol_sample_interval_sec: float
+    vol_min_samples: int
+    sigma_floor_per_sqrt_sec: float
+    decision_interval_sec: float
+    orderbook_poll_interval_sec: float
+    market_refresh_interval_sec: float
+    status_interval_sec: float
+    min_edge: Decimal
+    kelly_multiplier: Decimal
+    bankroll: Decimal
+    max_notional_per_order: Decimal
+    max_notional_per_window: Decimal
+    max_daily_notional: Decimal
+    min_order_value: Decimal
+    order_slippage_bps: int
+    order_cooldown_sec: float
+    end_blackout_sec: float
+    start_grace_sec: float
+    max_book_age_sec: float
+    settle_delay_sec: float
+    log_dir: str
+
+
+def load_live_params(path: Path) -> LiveParams:
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    binance = raw.get("binance") or {}
+    model_cfg = raw.get("model") or {}
+    live = raw.get("live") or {}
+    return LiveParams(
+        binance_symbol=str(binance.get("symbol", "btcusdt")).lower(),
+        binance_ws_url=str(binance.get("ws_url", "wss://stream.binance.com:9443/ws")).rstrip("/"),
+        max_feed_age_sec=float(binance.get("max_quote_age_sec", 5.0)),
+        vol_half_life_sec=float(model_cfg.get("vol_half_life_sec", 300.0)),
+        vol_sample_interval_sec=float(model_cfg.get("vol_sample_interval_sec", 1.0)),
+        vol_min_samples=int(model_cfg.get("vol_min_samples", 60)),
+        sigma_floor_per_sqrt_sec=float(model_cfg.get("sigma_floor_per_sqrt_sec", 1e-5)),
+        decision_interval_sec=float(live.get("decision_interval_sec", 0.25)),
+        orderbook_poll_interval_sec=float(live.get("orderbook_poll_interval_sec", 1.0)),
+        market_refresh_interval_sec=float(live.get("market_refresh_interval_sec", 5.0)),
+        status_interval_sec=float(live.get("status_interval_sec", 10.0)),
+        min_edge=D(live.get("min_edge", "0.02")),
+        kelly_multiplier=D(live.get("kelly_multiplier", "0.25")),
+        bankroll=D(live.get("bankroll", "50")),
+        max_notional_per_order=D(live.get("max_notional_per_order", "5.00")),
+        max_notional_per_window=D(live.get("max_notional_per_window", "20.00")),
+        max_daily_notional=D(live.get("max_daily_notional", "200.00")),
+        min_order_value=D(live.get("min_order_value", "0.90")),
+        order_slippage_bps=int(live.get("order_slippage_bps", 200)),
+        order_cooldown_sec=float(live.get("order_cooldown_sec", 2.0)),
+        end_blackout_sec=float(live.get("end_blackout_sec", 5.0)),
+        start_grace_sec=float(live.get("start_grace_sec", 10.0)),
+        max_book_age_sec=float(live.get("max_book_age_sec", 3.0)),
+        settle_delay_sec=float(live.get("settle_delay_sec", 20.0)),
+        log_dir=str(live.get("log_dir", "logs")),
+    )
+
+
+# --- pure decision logic ---------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TakerDecision:
+    outcome: str
+    fire: bool
+    reason: str
+    p_model: float
+    ask: Optional[Decimal] = None
+    ask_size: Optional[Decimal] = None
+    fee_per_share: Optional[Decimal] = None
+    cost_per_share: Optional[Decimal] = None
+    edge: Optional[Decimal] = None
+    kelly: Optional[Decimal] = None
+    shares: Optional[Decimal] = None
+    notional: Optional[Decimal] = None
+
+
+def evaluate_taker_side(
+    *,
+    outcome: str,
+    p_model: float,
+    ask: Optional[Decimal],
+    ask_size: Optional[Decimal],
+    fee_rate_bps: int,
+    min_edge: Decimal,
+    bankroll: Decimal,
+    kelly_multiplier: Decimal,
+    max_notional_per_order: Decimal,
+    remaining_window_notional: Decimal,
+    remaining_daily_notional: Decimal,
+    min_order_value: Decimal = Decimal("0.90"),
+) -> TakerDecision:
+    """Decide whether to sweep one side's best ask, and at what size.
+
+    edge = p_model - ask - fee(ask); fires when edge >= min_edge. Notional is
+    fractional Kelly on the all-in cost, capped by the per-order/window/day
+    budgets and by the visible ask size (the order is fill-or-kill, so asking
+    for more than the level shows would just kill). Because predict.fun rejects
+    orders under ~0.90 USD, a qualifying edge is bumped up to that floor when the
+    hard caps and ask depth allow it, and skipped otherwise.
+    """
+    if ask is None or ask_size is None or ask_size <= 0:
+        return TakerDecision(outcome=outcome, fire=False, reason="no_ask", p_model=p_model)
+    if not Decimal("0") < ask < Decimal("1"):
+        return TakerDecision(outcome=outcome, fire=False, reason="ask_out_of_range", p_model=p_model, ask=ask)
+
+    p = D(f"{p_model:.6f}")
+    fee_per_share = (D(fee_rate_bps) / D(10000)) * min(ask, Decimal("1") - ask)
+    cost = ask + fee_per_share
+    if cost >= 1:
+        return TakerDecision(outcome=outcome, fire=False, reason="cost_at_or_above_one", p_model=p_model, ask=ask, fee_per_share=fee_per_share, cost_per_share=cost)
+    edge = p - cost
+    if edge < min_edge:
+        return TakerDecision(outcome=outcome, fire=False, reason="below_min_edge", p_model=p_model, ask=ask, ask_size=ask_size, fee_per_share=fee_per_share, cost_per_share=cost, edge=edge)
+
+    kelly = edge / (Decimal("1") - cost)
+    hard_notional_cap = min(max_notional_per_order, remaining_window_notional, remaining_daily_notional)
+    if hard_notional_cap <= 0:
+        return TakerDecision(outcome=outcome, fire=False, reason="exposure_exhausted", p_model=p_model, ask=ask, ask_size=ask_size, fee_per_share=fee_per_share, cost_per_share=cost, edge=edge, kelly=kelly)
+
+    # Share-grid bounds: the venue floor is a ceiling (so notional clears
+    # min_order_value even after gridding), while ask depth and budget floor.
+    min_shares = max(MIN_SHARES, (min_order_value / cost).quantize(CENT, rounding=ROUND_CEILING))
+    ask_cap_shares = min(ask_size, MAX_SHARES).quantize(CENT, rounding=ROUND_FLOOR)
+    budget_cap_shares = (hard_notional_cap / cost).quantize(CENT, rounding=ROUND_FLOOR)
+    if ask_cap_shares < min_shares or budget_cap_shares < min_shares:
+        # Ask depth or remaining budget can't fund the venue-minimum notional.
+        return TakerDecision(outcome=outcome, fire=False, reason="below_min_order_value", p_model=p_model, ask=ask, ask_size=ask_size, fee_per_share=fee_per_share, cost_per_share=cost, edge=edge, kelly=kelly)
+
+    kelly_shares = (bankroll * kelly_multiplier * kelly / cost).quantize(CENT, rounding=ROUND_FLOOR)
+    shares = min(max(kelly_shares, min_shares), ask_cap_shares, budget_cap_shares)
+
+    return TakerDecision(
+        outcome=outcome,
+        fire=True,
+        reason="edge_above_threshold",
+        p_model=p_model,
+        ask=ask,
+        ask_size=ask_size,
+        fee_per_share=fee_per_share,
+        cost_per_share=cost,
+        edge=edge,
+        kelly=kelly,
+        shares=shares,
+        notional=(shares * cost).quantize(Decimal("0.0001"), rounding=ROUND_FLOOR),
+    )
+
+
+def window_winner(start_price: Decimal, end_price: Decimal) -> str:
+    # predict.fun BTC up/down: Up wins on a strictly higher close; treat an
+    # exactly flat close as Down (conservative for Up holders).
+    return "up" if end_price > start_price else "down"
+
+
+# --- live engine ------------------------------------------------------------------
+
+
+@dataclass
+class PendingSettlement:
+    market_id: str
+    outcome: str
+    shares: Decimal
+    cost_per_share: Decimal
+    window_end_ms: int
+    submitted: bool
+    settle_at_ms: int
+    attempts: int = 0
+
+
+@dataclass
+class EngineState:
+    market: Optional[Dict[str, Any]] = None
+    market_id: str = ""
+    window_start_ms: Optional[int] = None
+    window_end_ms: Optional[int] = None
+    fee_rate_bps: int = 0
+    up_token: str = ""
+    down_token: str = ""
+    start_price: Optional[Decimal] = None
+    start_price_source: str = ""
+    book: Optional[bot.PredictOrderbook] = None
+    book_ts: float = 0.0
+    book_attempt_ts: float = 0.0
+    window_notional: Decimal = Decimal("0")
+    daily_notional: Decimal = Decimal("0")
+    day_key: str = ""
+    cooldowns: Dict[str, float] = field(default_factory=dict)
+    pending: List[PendingSettlement] = field(default_factory=list)
+    paper_pnl: Decimal = Decimal("0")
+    live_pnl: Decimal = Decimal("0")
+    settled_wins: int = 0
+    settled_losses: int = 0
+    orders_fired: int = 0
+
+
+class LiveEngine:
+    def __init__(
+        self,
+        *,
+        cfg: bot.MarketConfig,
+        params: LiveParams,
+        feed: BinanceFeed,
+        public_client: bot.PredictPublicClient,
+        submit_enabled: bool = False,
+        private_client: Optional[bot.PredictPrivateClient] = None,
+        maker_address: str = "",
+        private_key: str = "",
+        signing_model: str = "predict_account",
+        order_builder: Optional[Any] = None,
+        account_config: Optional["pa.AccountConfig"] = None,
+    ) -> None:
+        self.cfg = cfg
+        self.params = params
+        self.feed = feed
+        self.public = public_client
+        self.submit_enabled = submit_enabled
+        self.private = private_client
+        self.maker_address = maker_address
+        self.private_key = private_key
+        self.signing_model = signing_model
+        self.order_builder = order_builder
+        self.account_config = account_config
+        self.state = EngineState()
+        self._last_market_refresh = 0.0
+        self._last_status = 0.0
+        self._last_error_log = 0.0
+        self._consecutive_errors = 0
+        self._block_reason = "starting"
+
+    # -- logging ----------------------------------------------------------------
+
+    def log(self, payload: Dict[str, Any]) -> None:
+        record = {"ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds"), **payload}
+        line = json.dumps(record, ensure_ascii=False, default=str)
+        print(line, flush=True)
+        log_dir = Path(self.params.log_dir)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = log_dir / f"live_{dt.datetime.now(dt.timezone.utc):%Y%m%d}.jsonl"
+        with log_file.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+
+    def _log_error(self, event_type: str, exc: Exception, **extra: Any) -> None:
+        now = time.time()
+        if now - self._last_error_log < 2.0:
+            return
+        self._last_error_log = now
+        self.log({"event_type": event_type, "error": f"{type(exc).__name__}: {exc}", **extra})
+
+    # -- main loop ----------------------------------------------------------------
+
+    def run(self, duration_sec: float = 0.0) -> None:
+        started = time.time()
+        self.log(
+            {
+                "event_type": "engine_start",
+                "mode": "live" if self.submit_enabled else "dry_run",
+                "venue": self.cfg.venue,
+                "asset": self.cfg.target_asset,
+                "window_minutes": self.cfg.target_minutes,
+                "min_edge": str(self.params.min_edge),
+                "kelly_multiplier": str(self.params.kelly_multiplier),
+                "bankroll": str(self.params.bankroll),
+            }
+        )
+        try:
+            while True:
+                if duration_sec > 0 and time.time() - started >= duration_sec:
+                    break
+                tick_started = time.time()
+                try:
+                    self.tick()
+                    self._consecutive_errors = 0
+                except KeyboardInterrupt:
+                    raise
+                except Exception as exc:
+                    self._consecutive_errors += 1
+                    self._log_error("engine_error", exc, consecutive=self._consecutive_errors)
+                    if self._consecutive_errors >= 200:
+                        self.log({"event_type": "engine_halt", "reason": "too_many_consecutive_errors"})
+                        break
+                elapsed = time.time() - tick_started
+                time.sleep(max(0.0, self.params.decision_interval_sec - elapsed))
+        except KeyboardInterrupt:
+            self.log({"event_type": "engine_stop", "reason": "keyboard_interrupt"})
+        finally:
+            self._emit_status(force=True)
+            self.log(
+                {
+                    "event_type": "engine_summary",
+                    "orders_fired": self.state.orders_fired,
+                    "paper_pnl": str(self.state.paper_pnl),
+                    "live_pnl": str(self.state.live_pnl),
+                    "settled_wins": self.state.settled_wins,
+                    "settled_losses": self.state.settled_losses,
+                    "pending_settlements": len(self.state.pending),
+                }
+            )
+
+    def tick(self) -> None:
+        now = time.time()
+        now_ms = int(now * 1000)
+        self._roll_day(now)
+        self._settle_pending(now_ms)
+        self._refresh_market(now, now_ms)
+        self._resolve_start_price(now_ms)
+        self._poll_book(now)
+        self._decide(now, now_ms)
+        self._emit_status()
+
+    # -- daily rollover ---------------------------------------------------------
+
+    def _roll_day(self, now: float) -> None:
+        day_key = dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%Y-%m-%d")
+        if self.state.day_key and day_key != self.state.day_key:
+            self.log({"event_type": "daily_roll", "previous_day": self.state.day_key, "daily_notional": str(self.state.daily_notional)})
+            self.state.daily_notional = Decimal("0")
+        self.state.day_key = day_key
+
+    # -- market discovery ---------------------------------------------------------
+
+    def _refresh_market(self, now: float, now_ms: int) -> None:
+        state = self.state
+        window_ended = state.window_end_ms is not None and now_ms >= state.window_end_ms
+        due = now - self._last_market_refresh >= self.params.market_refresh_interval_sec
+        if state.market is not None and not window_ended and not due:
+            return
+        self._last_market_refresh = now
+        markets = self.public.get_crypto_up_down_markets()
+        selected = bot.select_active_predict_market(
+            markets, asset=self.cfg.target_asset, minutes=self.cfg.target_minutes, now_ms=now_ms
+        )
+        if selected is None:
+            if state.market is not None:
+                self.log({"event_type": "no_active_market"})
+            state.market = None
+            state.market_id = ""
+            return
+
+        market_id = str(selected.get("id"))
+        if market_id != state.market_id:
+            start_ms, end_ms, window_source = bot.parse_predict_market_window(selected)
+            state.market = selected
+            state.market_id = market_id
+            state.window_start_ms = start_ms
+            state.window_end_ms = end_ms
+            state.fee_rate_bps = int(selected.get("feeRateBps") or 0)
+            state.up_token = bot.predict_token_for_outcome(selected, "up")
+            state.down_token = bot.predict_token_for_outcome(selected, "down")
+            state.start_price = None
+            state.start_price_source = ""
+            state.book = None
+            state.book_ts = 0.0
+            state.book_attempt_ts = 0.0
+            state.window_notional = Decimal("0")
+            state.cooldowns.clear()
+            self.log(
+                {
+                    "event_type": "market_switch",
+                    "market_id": market_id,
+                    "category_slug": selected.get("categorySlug"),
+                    "title": selected.get("title"),
+                    "window_start_ms": start_ms,
+                    "window_end_ms": end_ms,
+                    "window_source": window_source,
+                    "fee_rate_bps": state.fee_rate_bps,
+                }
+            )
+        else:
+            state.market = selected  # refresh variantData (startPrice may have filled in)
+
+    def _resolve_start_price(self, now_ms: int) -> None:
+        state = self.state
+        if state.market is None or state.start_price_source == "official":
+            return
+        variant = state.market.get("variantData") or {}
+        official = variant.get("startPrice")
+        if official is not None:
+            new_price = D(str(official))
+            self.log(
+                {
+                    "event_type": "start_price",
+                    "market_id": state.market_id,
+                    "start_price": str(new_price),
+                    "source": "official",
+                    "replaced_provisional": str(state.start_price) if state.start_price is not None else None,
+                }
+            )
+            state.start_price = new_price
+            state.start_price_source = "official"
+            return
+        if state.start_price is None and state.window_start_ms is not None:
+            provisional = self.feed.mid_at(state.window_start_ms / 1000.0, tolerance_sec=self.params.start_grace_sec)
+            if provisional is not None:
+                state.start_price = D(f"{provisional:.2f}")
+                state.start_price_source = "binance_provisional"
+                self.log(
+                    {
+                        "event_type": "start_price",
+                        "market_id": state.market_id,
+                        "start_price": str(state.start_price),
+                        "source": "binance_provisional",
+                    }
+                )
+
+    # -- orderbook ---------------------------------------------------------------
+
+    def _poll_book(self, now: float) -> None:
+        state = self.state
+        if state.market is None:
+            return
+        if now - state.book_attempt_ts < self.params.orderbook_poll_interval_sec:
+            return
+        state.book_attempt_ts = now
+        try:
+            state.book = self.public.get_orderbook(state.market_id)
+            state.book_ts = now
+        except Exception as exc:
+            self._log_error("orderbook_error", exc, market_id=state.market_id)
+
+    # -- decision ----------------------------------------------------------------
+
+    def _decide(self, now: float, now_ms: int) -> None:
+        state = self.state
+        snap = self.feed.snapshot()
+
+        self._block_reason = ""
+        self._last_snap = snap
+        self._last_p_up: Optional[float] = None
+
+        if state.market is None:
+            self._block_reason = "no_market"
+            return
+        if snap is None or snap.age_sec(now) > self.params.max_feed_age_sec:
+            self._block_reason = "feed_stale"
+            return
+        if not snap.vol_ready:
+            self._block_reason = "vol_warmup"
+            return
+        if state.start_price is None:
+            self._block_reason = "start_price_missing"
+            return
+        if state.window_end_ms is None:
+            self._block_reason = "window_unknown"
+            return
+        remaining_sec = (state.window_end_ms - now_ms) / 1000.0
+        if remaining_sec <= self.params.end_blackout_sec:
+            self._block_reason = "end_blackout"
+            return
+        if state.book is None or now - state.book_ts > self.params.max_book_age_sec:
+            self._block_reason = "book_stale"
+            return
+
+        p_up = prob_close_above_open(
+            snap.mid, float(state.start_price), snap.sigma_per_sqrt_sec, remaining_sec
+        )
+        self._last_p_up = p_up
+
+        for outcome in ("up", "down"):
+            cooldown_at = state.cooldowns.get(outcome, 0.0)
+            if now - cooldown_at < self.params.order_cooldown_sec:
+                continue
+            side_book = bot.target_book_for_outcome(state.book, outcome)
+            level = side_book.asks[0] if side_book.asks else None
+            decision = evaluate_taker_side(
+                outcome=outcome,
+                p_model=p_up if outcome == "up" else 1.0 - p_up,
+                ask=level.price if level else None,
+                ask_size=level.size if level else None,
+                fee_rate_bps=state.fee_rate_bps,
+                min_edge=self.params.min_edge,
+                bankroll=self.params.bankroll,
+                kelly_multiplier=self.params.kelly_multiplier,
+                max_notional_per_order=self.params.max_notional_per_order,
+                remaining_window_notional=self.params.max_notional_per_window - state.window_notional,
+                remaining_daily_notional=self.params.max_daily_notional - state.daily_notional,
+                min_order_value=self.params.min_order_value,
+            )
+            if decision.fire:
+                self._fire(decision, now, now_ms)
+
+    # -- order firing -------------------------------------------------------------
+
+    def _fire(self, decision: TakerDecision, now: float, now_ms: int) -> None:
+        state = self.state
+        token_id = state.up_token if decision.outcome == "up" else state.down_token
+        # MARKET taker sweep: pass the visible ask ladder so the SDK can walk it
+        # and size the fill-or-kill order with a slippage bound.
+        side_book = bot.target_book_for_outcome(state.book, decision.outcome) if state.book else None
+        ask_levels = [(level.price, level.size) for level in side_book.asks] if side_book else []
+        event: Dict[str, Any] = {
+            "event_type": "order_intent",
+            "mode": "live" if self.submit_enabled else "dry_run",
+            "strategy": "MARKET",
+            "market_id": state.market_id,
+            "outcome": decision.outcome,
+            "side": "buy",
+            "ask": str(decision.ask),
+            "ask_size": str(decision.ask_size),
+            "slippage_bps": self.params.order_slippage_bps,
+            "shares": str(decision.shares),
+            "notional_incl_fee": str(decision.notional),
+            "p_model": round(decision.p_model, 6),
+            "edge": str(decision.edge),
+            "kelly": str(decision.kelly),
+            "fee_per_share": str(decision.fee_per_share),
+            "fee_rate_bps": state.fee_rate_bps,
+            "start_price": str(state.start_price),
+            "start_price_source": state.start_price_source,
+            "remaining_sec": round((state.window_end_ms - now_ms) / 1000.0, 1) if state.window_end_ms else None,
+            "mid": self._last_snap.mid if self._last_snap else None,
+            "sigma_per_sqrt_sec": self._last_snap.sigma_per_sqrt_sec if self._last_snap else None,
+        }
+
+        submitted = False
+        if self.submit_enabled:
+            try:
+                response = self._submit_order(token_id, decision.shares, ask_levels)
+                event["event_type"] = "order_submitted"
+                event["response"] = response
+                submitted = True
+            except bot.PredictAPIError as exc:
+                event["event_type"] = "order_rejected"
+                event["error"] = str(exc)
+                self.log(event)
+                # Even a rejected sweep burns the moment; cool down briefly so we
+                # do not hammer the venue with the same stale signal.
+                state.cooldowns[decision.outcome] = now
+                return
+            except Exception as exc:
+                event["event_type"] = "order_error"
+                event["error"] = f"{type(exc).__name__}: {exc}"
+                self.log(event)
+                state.cooldowns[decision.outcome] = now
+                return
+
+        self.log(event)
+        # Track exposure for both dry-run (paper) and live fills. A killed FOK
+        # would overstate live exposure slightly, but erring toward *less*
+        # subsequent size is the safe direction; the JSONL response field keeps
+        # the ground truth for reconciliation.
+        state.orders_fired += 1
+        state.window_notional += decision.notional
+        state.daily_notional += decision.notional
+        state.cooldowns[decision.outcome] = now
+        state.pending.append(
+            PendingSettlement(
+                market_id=state.market_id,
+                outcome=decision.outcome,
+                shares=decision.shares,
+                cost_per_share=decision.cost_per_share,
+                window_end_ms=state.window_end_ms or now_ms,
+                submitted=submitted,
+                settle_at_ms=(state.window_end_ms or now_ms) + int(self.params.settle_delay_sec * 1000),
+            )
+        )
+
+    def _submit_order(self, token_id: str, shares: Decimal, ask_levels: list) -> Dict[str, Any]:
+        if self.private is None or self.order_builder is None:
+            raise RuntimeError("live submission requires an authenticated client and an SDK order builder")
+        market = self.state.market or {}
+        # predict.fun only allows fill-or-kill on MARKET orders; the SDK builds
+        # and (Kernel/ERC-1271 for a Predict Account) signs it.
+        payload = pa.signed_market_order_payload(
+            self.order_builder,
+            market=market,
+            token_id=token_id,
+            shares=shares,
+            ask_levels=ask_levels,
+            fee_rate_bps=self.state.fee_rate_bps,
+            slippage_bps=self.params.order_slippage_bps,
+            side="buy",
+        )
+        try:
+            return self.private.post_json("/v1/orders", payload)
+        except bot.PredictAPIError as exc:
+            if exc.status != 401:
+                raise
+            # JWT expired mid-session: re-authenticate once and retry.
+            self._reauthenticate()
+            return self.private.post_json("/v1/orders", payload)
+
+    def _reauthenticate(self) -> None:
+        if self.signing_model == "predict_account" and self.account_config is not None:
+            pa.authenticate(self.order_builder, self.account_config, self.private)
+        else:
+            message = self.private.get_auth_message()
+            signature, signer = bot.sign_predict_auth_message(message, self.private_key)
+            self.private.authenticate(signer=signer, message=message, signature=signature)
+
+    # -- settlement tracking --------------------------------------------------------
+
+    def _settle_pending(self, now_ms: int) -> None:
+        state = self.state
+        if not state.pending:
+            return
+        market_cache: Dict[str, Dict[str, Any]] = {}
+        remaining: List[PendingSettlement] = []
+        for item in state.pending:
+            if now_ms < item.settle_at_ms:
+                remaining.append(item)
+                continue
+            try:
+                market = market_cache.get(item.market_id)
+                if market is None:
+                    market = self.public.get_market(item.market_id)
+                    market_cache[item.market_id] = market
+            except Exception as exc:
+                self._log_error("settlement_fetch_error", exc, market_id=item.market_id)
+                item.attempts += 1
+                item.settle_at_ms = now_ms + 30_000
+                remaining.append(item)
+                continue
+            variant = market.get("variantData") or {}
+            start_raw = variant.get("startPrice")
+            end_raw = variant.get("endPrice")
+            if start_raw is None or end_raw is None:
+                item.attempts += 1
+                if item.attempts >= 20:
+                    self.log({"event_type": "settlement_unknown", "market_id": item.market_id, "outcome": item.outcome, "shares": str(item.shares)})
+                    continue
+                item.settle_at_ms = now_ms + 30_000
+                remaining.append(item)
+                continue
+            winner = window_winner(D(str(start_raw)), D(str(end_raw)))
+            won = item.outcome == winner
+            pnl = item.shares * ((Decimal("1") - item.cost_per_share) if won else -item.cost_per_share)
+            if item.submitted:
+                state.live_pnl += pnl
+            else:
+                state.paper_pnl += pnl
+            if won:
+                state.settled_wins += 1
+            else:
+                state.settled_losses += 1
+            self.log(
+                {
+                    "event_type": "settlement",
+                    "market_id": item.market_id,
+                    "outcome": item.outcome,
+                    "winner": winner,
+                    "won": won,
+                    "shares": str(item.shares),
+                    "cost_per_share": str(item.cost_per_share),
+                    "pnl": str(pnl),
+                    "mode": "live" if item.submitted else "paper",
+                    "start_price": str(start_raw),
+                    "end_price": str(end_raw),
+                    "cum_paper_pnl": str(state.paper_pnl),
+                    "cum_live_pnl": str(state.live_pnl),
+                    "record": f"{state.settled_wins}W-{state.settled_losses}L",
+                }
+            )
+        state.pending = remaining
+
+    # -- status ------------------------------------------------------------------
+
+    def _emit_status(self, force: bool = False) -> None:
+        now = time.time()
+        if not force and now - self._last_status < self.params.status_interval_sec:
+            return
+        self._last_status = now
+        state = self.state
+        snap: Optional[FeedSnapshot] = getattr(self, "_last_snap", None)
+        book = state.book
+        up_ask = str(book.asks[0].price) if book and book.asks else None
+        up_bid = str(book.bids[0].price) if book and book.bids else None
+        self.log(
+            {
+                "event_type": "status",
+                "block_reason": self._block_reason or None,
+                "market_id": state.market_id or None,
+                "mid": snap.mid if snap else None,
+                "feed_age_sec": round(snap.age_sec(now), 2) if snap else None,
+                "sigma_per_sqrt_sec": snap.sigma_per_sqrt_sec if snap else None,
+                "vol_ready": snap.vol_ready if snap else False,
+                "start_price": str(state.start_price) if state.start_price is not None else None,
+                "start_price_source": state.start_price_source or None,
+                "p_up": round(self._last_p_up, 4) if getattr(self, "_last_p_up", None) is not None else None,
+                "up_bid": up_bid,
+                "up_ask": up_ask,
+                "book_age_sec": round(now - state.book_ts, 2) if state.book_ts else None,
+                "remaining_sec": round((state.window_end_ms - now * 1000) / 1000.0, 1) if state.window_end_ms else None,
+                "window_notional": str(state.window_notional),
+                "daily_notional": str(state.daily_notional),
+                "orders_fired": state.orders_fired,
+                "pending_settlements": len(state.pending),
+                "paper_pnl": str(state.paper_pnl),
+                "live_pnl": str(state.live_pnl),
+                "feed_error": self.feed.last_error or None,
+            }
+        )
+
+
+# --- CLI ---------------------------------------------------------------------------
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Binance-fed model-taker bot for predict.fun BTC 15-minute markets")
+    parser.add_argument("--config", default="config.example.yaml")
+    parser.add_argument("--env-file", default=".env.local")
+    parser.add_argument("--duration", type=float, default=0.0, help="Run for N seconds then exit (0 = run until interrupted)")
+    parser.add_argument("--submit", action="store_true", help="Submit real orders; also requires dry_run: false in the config")
+    parser.add_argument("--log-dir", default="", help="Override live.log_dir from the config")
+    args = parser.parse_args()
+
+    config_path = Path(args.config)
+    env_file = Path(args.env_file)
+    cfg = bot.load_config(config_path)
+    params = load_live_params(config_path)
+    if args.log_dir:
+        params = LiveParams(**{**params.__dict__, "log_dir": args.log_dir})
+    if cfg.venue != "predictfun":
+        parser.error(f"live.py only supports venue predictfun, got {cfg.venue}")
+
+    api_key = bot.predict_api_key(env_file)
+    if not api_key and cfg.predict_api.base_url.rstrip("/") == bot.PREDICT_MAINNET_API:
+        print(json.dumps({"event_type": "warning", "message": "PREDICT_API_KEY missing; mainnet reads will fail"}), flush=True)
+    public_client = bot.PredictPublicClient(base_url=cfg.predict_api.base_url, api_key=api_key)
+
+    submit_enabled = False
+    private_client: Optional[bot.PredictPrivateClient] = None
+    maker_address = ""
+    private_key = ""
+    signing_model = cfg.predict_account.signing_model
+    order_builder: Optional[Any] = None
+    account_config: Optional[pa.AccountConfig] = None
+    if args.submit:
+        if cfg.dry_run:
+            parser.error("--submit requires dry_run: false in the config (explicit double opt-in)")
+        private_key = bot.env_or_file_value("EOA_PRIVATE_KEY", env_file)
+        if not private_key:
+            parser.error(f"--submit requires EOA_PRIVATE_KEY in the environment or {env_file}")
+        private_client = bot.PredictPrivateClient(base_url=cfg.predict_api.base_url, api_key=api_key)
+        if signing_model == "predict_account":
+            # Smart-wallet path: SDK signs Kernel/ERC-1271 orders and we auth as
+            # the Predict Account. make_order_builder verifies on-chain ownership.
+            account_config = pa.load_account_config(cfg, env_file)
+            order_builder = pa.make_order_builder(account_config)
+            pa.authenticate(order_builder, account_config, private_client)
+            maker_address = account_config.predict_account
+        else:
+            maker_address = cfg.predict_account.maker_address
+            if not maker_address or bot.is_placeholder(maker_address):
+                parser.error("--submit (eoa) requires predictfun_account.maker_address in the config")
+            from predict_sdk import ChainId, OrderBuilder
+
+            order_builder = OrderBuilder.make(ChainId(cfg.predict_api.chain_id), private_key)
+            message = private_client.get_auth_message()
+            signature, signer = bot.sign_predict_auth_message(message, private_key)
+            private_client.authenticate(signer=signer, message=message, signature=signature)
+        submit_enabled = True
+
+    vol = EwmaVolEstimator(
+        half_life_sec=params.vol_half_life_sec,
+        sample_interval_sec=params.vol_sample_interval_sec,
+        min_samples=params.vol_min_samples,
+        sigma_floor_per_sqrt_sec=params.sigma_floor_per_sqrt_sec,
+    )
+    feed = BinanceFeed(symbol=params.binance_symbol, ws_base_url=params.binance_ws_url, vol=vol)
+    feed.start()
+    try:
+        if not feed.wait_for_first_tick(30.0):
+            raise SystemExit(f"no Binance ticks within 30s (last error: {feed.last_error or 'none'})")
+        engine = LiveEngine(
+            cfg=cfg,
+            params=params,
+            feed=feed,
+            public_client=public_client,
+            submit_enabled=submit_enabled,
+            private_client=private_client,
+            maker_address=maker_address,
+            private_key=private_key,
+            signing_model=signing_model,
+            order_builder=order_builder,
+            account_config=account_config,
+        )
+        engine.run(duration_sec=args.duration)
+    finally:
+        feed.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

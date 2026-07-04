@@ -1,0 +1,92 @@
+dry_run: true
+venue: predictfun
+
+# predict.fun REST/chain settings.
+# Mainnet API needs PREDICT_API_KEY in an ignored .env.local file.
+# For key-less experiments switch to https://api-testnet.predict.fun + chain_id 97.
+predict_api:
+  base_url: "https://api.predict.fun"
+  chain_id: 56
+
+# Trading model. Two signing paths:
+# - predict_account (recommended for real funds): a ZeroDev Kernel smart wallet
+#   ("Predict Account") holds the USDT. Set predict_account to that address and
+#   put its owner/Privy key in EOA_PRIVATE_KEY; live.py signs via predict-sdk.
+# - eoa: the wallet in maker_address holds USDT directly and signs its own orders.
+# fee_rate_bps AUTO_DISCOVER: signed from the market's feeRateBps (e.g. 200 = 2%).
+# Never commit private keys, API keys, or JWTs.
+predictfun_account:
+  signing_model: eoa                 # or: predict_account
+  signature_type: 0
+  maker_address: "REPLACE_WITH_EOA_WALLET"
+  predict_account: "REPLACE_WITH_PREDICT_ACCOUNT_ADDRESS"  # only for signing_model: predict_account
+  fee_rate_bps: "AUTO_DISCOVER_FROM_PREDICTFUN"
+
+market:
+  name: btc15m_one_market
+  polymarket_url: "REPLACE_WITH_POLYMARKET_BTC15_URL"
+  polymarket_slug: "AUTO_DISCOVER_FROM_POLYMARKET"
+  polymarket_series_slug: "btc-up-or-down-15m"
+  polymarket_condition_id: "AUTO_DISCOVER_FROM_POLYMARKET"
+  polymarket_yes_token_id: "AUTO_DISCOVER_FROM_POLYMARKET"
+  polymarket_no_token_id: "AUTO_DISCOVER_FROM_POLYMARKET"
+  target_url: "https://predict.fun/market/btc-updown-15m"
+  target_market_id: "AUTO_DISCOVER_FROM_PREDICTFUN"
+  target_asset: btc
+  target_minutes: 15
+  target_outcome: up
+  polarity: same
+
+risk:
+  shares: "1"
+  min_expected_edge: "0.005"
+  edge_cents: "0.01"
+  tick_size: "0.01"
+  max_notional_per_order: "5.00"
+  quote_ttl_ms: 1000
+
+fee:
+  base_fee_pct: "0.02"
+  discount_multiplier: "1.0"
+sample_quotes:
+  poly_direct_target_bid: "0.56"
+  poly_opposite_outcome_ask: "0.43"
+  target_ask: "0.53"
+
+# --- live.py (Binance-fed model taker) ---------------------------------------
+# The sections below are only read by live.py. The polymarket_* keys above are
+# legacy bot.py inputs and are ignored by the live bot.
+
+# Binance spot feed. 15-minute markets resolve on Chainlink's Binance book mid,
+# so the bookTicker midpoint is the signal source.
+binance:
+  symbol: btcusdt
+  ws_url: "wss://stream.binance.com:9443/ws"
+  max_quote_age_sec: 5.0        # do not trade on a feed older than this
+
+# Probability model: p_up = Phi( ln(S_now/S_start) / (sigma * sqrt(remaining_sec)) )
+model:
+  vol_half_life_sec: 300        # EWMA half-life of 1-second log-return variance
+  vol_sample_interval_sec: 1.0  # downsample ticks to this grid
+  vol_min_samples: 60           # no trading until this many returns observed
+  sigma_floor_per_sqrt_sec: 0.00001  # floor so p never saturates on dead vol
+
+live:
+  decision_interval_sec: 0.25       # evaluate edges this often
+  orderbook_poll_interval_sec: 1.0  # predict.fun REST book poll
+  market_refresh_interval_sec: 5.0  # re-discover the active window / startPrice
+  status_interval_sec: 10.0         # heartbeat status line cadence
+  min_edge: "0.02"                  # fire when p_model - ask - fee >= this margin
+  kelly_multiplier: "0.25"          # fractional Kelly (1.0 = full Kelly)
+  bankroll: "50"                    # USD bankroll the Kelly fraction applies to
+  max_notional_per_order: "5.00"    # hard cap per single order (incl. fee)
+  max_notional_per_window: "20.00"  # hard cap per 15-minute market
+  max_daily_notional: "200.00"      # hard cap per UTC day
+  min_order_value: "0.90"           # venue rejects orders under ~0.90 USD; edges are bumped to this floor
+  order_slippage_bps: 200           # MARKET (taker) order slippage bound in bps
+  order_cooldown_sec: 2.0           # per-outcome pause after firing
+  end_blackout_sec: 5.0             # no new orders in the last N seconds of a window
+  start_grace_sec: 10.0             # provisional Binance start price tolerance
+  max_book_age_sec: 3.0             # do not trade on a book snapshot older than this
+  settle_delay_sec: 20.0            # wait after window end before fetching the result
+  log_dir: "logs"
