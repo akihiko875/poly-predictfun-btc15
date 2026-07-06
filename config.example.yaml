@@ -64,6 +64,13 @@ binance:
   ws_url: "wss://stream.binance.com:9443/ws"
   max_quote_age_sec: 5.0        # do not trade on a feed older than this
 
+# predict.fun orderbook WebSocket (predictOrderbook/{marketId}). Pushes a full
+# book snapshot on every change instead of the 1s REST poll; REST stays as a
+# fallback when the socket is down or resubscribing after a window roll.
+predict_ws:
+  enabled: true
+  url: "wss://ws.predict.fun/ws"
+
 # Probability model: p_up = Phi( ln(S_now/S_start) / (sigma * sqrt(remaining_sec)) )
 model:
   vol_half_life_sec: 300        # EWMA half-life of 1-second log-return variance
@@ -72,8 +79,8 @@ model:
   sigma_floor_per_sqrt_sec: 0.00001  # floor so p never saturates on dead vol
 
 live:
-  decision_interval_sec: 0.25       # evaluate edges this often
-  orderbook_poll_interval_sec: 1.0  # predict.fun REST book poll
+  decision_interval_sec: 0.1        # evaluate edges this often (WS book makes this cheap)
+  orderbook_poll_interval_sec: 1.0  # predict.fun REST book poll (fallback only when WS is down)
   market_refresh_interval_sec: 5.0  # re-discover the active window / startPrice
   status_interval_sec: 10.0         # heartbeat status line cadence
   min_edge: "0.02"                  # fire when p_model - ask - fee >= this margin

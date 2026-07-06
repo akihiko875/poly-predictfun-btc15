@@ -33,6 +33,7 @@ import yaml
 import bot
 import predict_account as pa
 from binance_feed import BinanceFeed, FeedSnapshot
+from predict_ws import PredictOrderbookFeed
 from model import EwmaVolEstimator, prob_close_above_open
 from bot import CENT, D
 
@@ -56,6 +57,8 @@ class LiveParams:
     sigma_floor_per_sqrt_sec: float
     decision_interval_sec: float
     orderbook_poll_interval_sec: float
+    use_predict_ws: bool
+    predict_ws_url: str
     market_refresh_interval_sec: float
     status_interval_sec: float
     min_edge: Decimal
@@ -79,6 +82,7 @@ def load_live_params(path: Path) -> LiveParams:
     binance = raw.get("binance") or {}
     model_cfg = raw.get("model") or {}
     live = raw.get("live") or {}
+    predict_ws = raw.get("predict_ws") or {}
     return LiveParams(
         binance_symbol=str(binance.get("symbol", "btcusdt")).lower(),
         binance_ws_url=str(binance.get("ws_url", "wss://stream.binance.com:9443/ws")).rstrip("/"),
@@ -87,8 +91,10 @@ def load_live_params(path: Path) -> LiveParams:
         vol_sample_interval_sec=float(model_cfg.get("vol_sample_interval_sec", 1.0)),
         vol_min_samples=int(model_cfg.get("vol_min_samples", 60)),
         sigma_floor_per_sqrt_sec=float(model_cfg.get("sigma_floor_per_sqrt_sec", 1e-5)),
-        decision_interval_sec=float(live.get("decision_interval_sec", 0.25)),
+        decision_interval_sec=float(live.get("decision_interval_sec", 0.1)),
         orderbook_poll_interval_sec=float(live.get("orderbook_poll_interval_sec", 1.0)),
+        use_predict_ws=bool(predict_ws.get("enabled", True)),
+        predict_ws_url=str(predict_ws.get("url", "wss://ws.predict.fun/ws")),
         market_refresh_interval_sec=float(live.get("market_refresh_interval_sec", 5.0)),
         status_interval_sec=float(live.get("status_interval_sec", 10.0)),
         min_edge=D(live.get("min_edge", "0.02")),
@@ -233,6 +239,7 @@ class EngineState:
     book: Optional[bot.PredictOrderbook] = None
     book_ts: float = 0.0
     book_attempt_ts: float = 0.0
+    book_source: str = ""
     window_notional: Decimal = Decimal("0")
     daily_notional: Decimal = Decimal("0")
     day_key: str = ""
@@ -253,6 +260,7 @@ class LiveEngine:
         params: LiveParams,
         feed: BinanceFeed,
         public_client: bot.PredictPublicClient,
+        book_feed: Optional[PredictOrderbookFeed] = None,
         submit_enabled: bool = False,
         private_client: Optional[bot.PredictPrivateClient] = None,
         maker_address: str = "",
@@ -265,6 +273,7 @@ class LiveEngine:
         self.params = params
         self.feed = feed
         self.public = public_client
+        self.book_feed = book_feed
         self.submit_enabled = submit_enabled
         self.private = private_client
         self.maker_address = maker_address
@@ -391,6 +400,11 @@ class LiveEngine:
         market_id = str(selected.get("id"))
         if market_id != state.market_id:
             start_ms, end_ms, window_source = bot.parse_predict_market_window(selected)
+            if self.book_feed is not None:
+                try:
+                    self.book_feed.set_market(int(market_id))
+                except (TypeError, ValueError):
+                    pass
             state.market = selected
             state.market_id = market_id
             state.window_start_ms = start_ms
@@ -460,12 +474,24 @@ class LiveEngine:
         state = self.state
         if state.market is None:
             return
+        # Prefer the pushed WebSocket book; it updates on every change instead of
+        # once per REST poll, which is the whole point of the latency rework.
+        if self.book_feed is not None:
+            ws_book, ws_ts = self.book_feed.latest_book(state.market_id)
+            if ws_book is not None and now - ws_ts <= self.params.max_book_age_sec:
+                state.book = ws_book
+                state.book_ts = ws_ts
+                state.book_source = "ws"
+                return
+        # REST fallback (rate-limited): WS not connected yet, resubscribing after a
+        # window roll, or its book went stale.
         if now - state.book_attempt_ts < self.params.orderbook_poll_interval_sec:
             return
         state.book_attempt_ts = now
         try:
             state.book = self.public.get_orderbook(state.market_id)
             state.book_ts = now
+            state.book_source = "rest"
         except Exception as exc:
             self._log_error("orderbook_error", exc, market_id=state.market_id)
 
@@ -730,6 +756,9 @@ class LiveEngine:
                 "p_up": round(self._last_p_up, 4) if getattr(self, "_last_p_up", None) is not None else None,
                 "up_bid": up_bid,
                 "up_ask": up_ask,
+                "book_source": state.book_source or None,
+                "book_ws_connected": self.book_feed.connected if self.book_feed else None,
+                "book_ws_msgs": self.book_feed.message_count if self.book_feed else None,
                 "book_age_sec": round(now - state.book_ts, 2) if state.book_ts else None,
                 "remaining_sec": round((state.window_end_ms - now * 1000) / 1000.0, 1) if state.window_end_ms else None,
                 "window_notional": str(state.window_notional),
@@ -810,6 +839,15 @@ def main() -> int:
     )
     feed = BinanceFeed(symbol=params.binance_symbol, ws_base_url=params.binance_ws_url, vol=vol)
     feed.start()
+
+    book_feed: Optional[PredictOrderbookFeed] = None
+    if params.use_predict_ws:
+        if api_key:
+            book_feed = PredictOrderbookFeed(api_key=api_key, ws_url=params.predict_ws_url)
+            book_feed.start()
+        else:
+            print(json.dumps({"event_type": "warning", "message": "predict_ws enabled but PREDICT_API_KEY missing; falling back to REST book polling"}), flush=True)
+
     try:
         if not feed.wait_for_first_tick(30.0):
             raise SystemExit(f"no Binance ticks within 30s (last error: {feed.last_error or 'none'})")
@@ -818,6 +856,7 @@ def main() -> int:
             params=params,
             feed=feed,
             public_client=public_client,
+            book_feed=book_feed,
             submit_enabled=submit_enabled,
             private_client=private_client,
             maker_address=maker_address,
@@ -829,6 +868,8 @@ def main() -> int:
         engine.run(duration_sec=args.duration)
     finally:
         feed.stop()
+        if book_feed is not None:
+            book_feed.stop()
     return 0
 
 

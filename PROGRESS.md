@@ -1,6 +1,6 @@
 # Progress Notes
 
-Last updated: 2026-07-05
+Last updated: 2026-07-05 (WebSocket orderbook rework)
 
 ## What this repo is
 
@@ -33,6 +33,10 @@ GitHub) is the new, independent one built on top of that starter.
 - `binance_feed.py` — `btcusdt@bookTicker` WebSocket in a background thread,
   auto-reconnect, feeds the vol estimator, keeps a short mid-price history
   (used to reconstruct a window's start price before predict.fun publishes it).
+- `predict_ws.py` — predict.fun orderbook WebSocket feed
+  (`predictOrderbook/{marketId}` over `wss://ws.predict.fun/ws`, `x-api-key`
+  header auth, 15s heartbeat echo). Pushes full book snapshots on every change;
+  the engine reads this instead of REST polling, with REST as a fallback.
 - `live.py` — the engine + CLI. Tracks the active predict.fun market/window,
   polls the target orderbook, evaluates both Up/Down edges every tick, fires
   MARKET+FOK taker orders when edge clears fee + margin, tracks paper/live PnL
@@ -89,6 +93,34 @@ GitHub) is the new, independent one built on top of that starter.
    path) and re-validated in dry-run (61 tests pass; dry-run logs show
    correctly formed `MARKET` order intents with min-order-value bump-up).
 
+## Second live session (30-minute autonomous run, 2026-07-05)
+
+Ran `live.py --submit` for a bounded 30 minutes (caps: $2/order, $2/window,
+~$2.2/day). Result: **1 order, 1 win, +0.291746 USDT.**
+- The single fire was a textbook stale-quote snipe: BTC jumped +24 USD in the
+  first ~70s of the window while a 156-share Up ask sat stale at 0.87 and the
+  model already read p_up=0.998 (edge 0.126). Bought Up 2.29 @ 0.87, held,
+  won (start 62750.565 -> end 62755.005).
+- Only 1 order in ~2 windows because sizing looks at the *best ask level only*;
+  when the top of book is thin, the ~0.90 USD venue minimum can't be met even
+  if deeper levels + edge exist. So the bot is selective. Open idea: size
+  across multiple ask levels, and/or lower `min_edge`.
+
+## Latency rework: WebSocket orderbook (2026-07-05)
+
+predict.fun shipped a WebSocket API (`wss://ws.predict.fun/ws`, announced late
+2026). Replaced the 1s REST book poll with a pushed `predictOrderbook/{id}`
+subscription. Wire format was confirmed empirically before implementing:
+- subscribe `{"method":"subscribe","requestId":N,"params":["predictOrderbook/<id>"]}`,
+  ack `{"type":"R","success":true}`, pushes `{"type":"M","topic":...,"data":{"bids":[[p,s]...],"asks":[[p,s]...]}}`.
+- bids/asks are `[price,size]` arrays (same as REST -> `bot.parse_predict_orderbook`
+  parses WS data directly). Full snapshot each message (no deltas).
+- Heartbeat `{"topic":"heartbeat","data":<ms>}` every 15s, must be echoed.
+- Observed ~4-10 book messages/sec; engine book age dropped from ~1s to <0.5s.
+- `decision_interval_sec` lowered 0.25 -> 0.1 (reading pushed books is cheap).
+- Reaction path is now ~0.1-0.2s (was up to ~1.25s). REST book read kept as a
+  fallback for the connect gap / window-roll resubscribe / socket drop.
+
 ## Current status
 
 - Implementation complete and pushed: https://github.com/akihiko875/poly-predictfun-btc15
@@ -99,10 +131,10 @@ GitHub) is the new, independent one built on top of that starter.
   committed — those live only in the local, untracked `config.local.yaml`
   and `.env.local`).
 - `python -m pytest -q` -> 61 passed.
-- `live.py --submit` (the continuous autonomous engine) has **not** been
-  launched for a real trading session yet — only the one-shot
-  `predict_account.py order-test --submit` has fired a real order so far.
-  Launching the continuous engine is a manual step for the user (an AI
+- `live.py --submit` HAS now run one real 30-minute session (see above): the
+  continuous engine works end-to-end (WS feeds -> model -> MARKET+FOK Kernel
+  order -> fill -> settlement). Balance after that session ≈ 2.69 USDT.
+  Launching further sessions is a manual step for the user (an AI
   agent's auto-mode safety guard blocks starting an autonomous
   real-money-order loop on its own).
 

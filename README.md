@@ -12,6 +12,9 @@ every price band (3,726 of 3,740 fills in Bitcoin Up or Down, ~94% in the
 
 ## Strategy
 
+0. Both feeds are pushed over WebSocket: Binance for the mid price and
+   predict.fun (`predictOrderbook/{marketId}`) for the target book, so the hot
+   path never blocks on a REST poll. REST book reads remain only as a fallback.
 1. Subscribe to `btcusdt@bookTicker`; mid = (best bid + best ask) / 2.
 2. Track realized vol as an EWMA of 1-second log returns (sigma per sqrt-second).
 3. Model probability the window closes above its open:
@@ -51,6 +54,10 @@ as a provisional stand-in.
   orders, paper/live settlement PnL, JSONL logging).
 - `binance_feed.py` - Binance bookTicker WebSocket thread with auto-reconnect,
   vol tracking, and 1-second sample history.
+- `predict_ws.py` - predict.fun orderbook WebSocket feed
+  (`predictOrderbook/{marketId}` over `wss://ws.predict.fun/ws`). Pushes a full
+  book snapshot on every change; the engine reads it in place of REST polling
+  (REST stays as a fallback). Resubscribes when the 15-minute window rolls.
 - `model.py` - Phi model, EWMA vol estimator, Kelly fraction (pure, tested).
 - `predict_account.py` - Predict Account (Kernel smart-wallet) signing bridge.
   Wraps the official `predict-sdk` to auth as the smart wallet, build/Kernel-sign
