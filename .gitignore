@@ -11,6 +11,8 @@ logs/
 reports/*.json
 reports/*.csv
 reports/*.jsonl
+# backtest artifacts: fetched Binance klines cache + generated summaries
+reports/backtest/
 data/*.jsonl
 data/*.csv
 config.local*.yaml
