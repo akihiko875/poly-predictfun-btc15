@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
@@ -268,6 +269,7 @@ class LiveEngine:
         signing_model: str = "predict_account",
         order_builder: Optional[Any] = None,
         account_config: Optional["pa.AccountConfig"] = None,
+        wake: Optional[threading.Event] = None,
     ) -> None:
         self.cfg = cfg
         self.params = params
@@ -281,6 +283,9 @@ class LiveEngine:
         self.signing_model = signing_model
         self.order_builder = order_builder
         self.account_config = account_config
+        # Set by the feed threads on every new message; lets the loop react the
+        # instant fresh data lands instead of waiting out a fixed poll interval.
+        self._wake = wake or threading.Event()
         self.state = EngineState()
         self._last_market_refresh = 0.0
         self._last_status = 0.0
@@ -327,7 +332,6 @@ class LiveEngine:
             while True:
                 if duration_sec > 0 and time.time() - started >= duration_sec:
                     break
-                tick_started = time.time()
                 try:
                     self.tick()
                     self._consecutive_errors = 0
@@ -339,8 +343,12 @@ class LiveEngine:
                     if self._consecutive_errors >= 200:
                         self.log({"event_type": "engine_halt", "reason": "too_many_consecutive_errors"})
                         break
-                elapsed = time.time() - tick_started
-                time.sleep(max(0.0, self.params.decision_interval_sec - elapsed))
+                # Sleep only until the next feed push (Binance mid or predict.fun
+                # book), not a fixed interval; decision_interval_sec is now just
+                # the idle-heartbeat ceiling for housekeeping (market refresh,
+                # settlement checks, status logs) when no message arrives.
+                self._wake.wait(timeout=self.params.decision_interval_sec)
+                self._wake.clear()
         except KeyboardInterrupt:
             self.log({"event_type": "engine_stop", "reason": "keyboard_interrupt"})
         finally:
@@ -837,13 +845,17 @@ def main() -> int:
         min_samples=params.vol_min_samples,
         sigma_floor_per_sqrt_sec=params.sigma_floor_per_sqrt_sec,
     )
-    feed = BinanceFeed(symbol=params.binance_symbol, ws_base_url=params.binance_ws_url, vol=vol)
+    # Shared by both feeds and the engine so a new Binance tick or predict.fun
+    # book push wakes the decision loop immediately instead of it waiting out
+    # a fixed poll interval.
+    wake_event = threading.Event()
+    feed = BinanceFeed(symbol=params.binance_symbol, ws_base_url=params.binance_ws_url, vol=vol, wake=wake_event)
     feed.start()
 
     book_feed: Optional[PredictOrderbookFeed] = None
     if params.use_predict_ws:
         if api_key:
-            book_feed = PredictOrderbookFeed(api_key=api_key, ws_url=params.predict_ws_url)
+            book_feed = PredictOrderbookFeed(api_key=api_key, ws_url=params.predict_ws_url, wake=wake_event)
             book_feed.start()
         else:
             print(json.dumps({"event_type": "warning", "message": "predict_ws enabled but PREDICT_API_KEY missing; falling back to REST book polling"}), flush=True)
@@ -864,6 +876,7 @@ def main() -> int:
             signing_model=signing_model,
             order_builder=order_builder,
             account_config=account_config,
+            wake=wake_event,
         )
         engine.run(duration_sec=args.duration)
     finally:

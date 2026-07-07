@@ -36,11 +36,15 @@ class PredictOrderbookFeed:
         ws_url: str = PREDICT_WS_URL,
         reconnect_delay_sec: float = 2.0,
         recv_timeout_sec: float = 2.0,
+        wake: Optional[threading.Event] = None,
     ) -> None:
         self.api_key = api_key
         self.ws_url = ws_url.rstrip("/")
         self.reconnect_delay_sec = float(reconnect_delay_sec)
         self.recv_timeout_sec = float(recv_timeout_sec)
+        # Set by the engine so a new tick can react the instant a book update
+        # lands, instead of waiting out a fixed poll interval.
+        self._wake = wake
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._desired_market: Optional[int] = None
@@ -194,3 +198,5 @@ class PredictOrderbookFeed:
             self._book_market = market_id
             self._book_ts = time.time()
             self._msg_count += 1
+        if self._wake is not None:
+            self._wake.set()

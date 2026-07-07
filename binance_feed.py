@@ -49,12 +49,16 @@ class BinanceFeed:
         vol: Optional[EwmaVolEstimator] = None,
         history_sec: float = 1800.0,
         reconnect_delay_sec: float = 2.0,
+        wake: Optional[threading.Event] = None,
     ) -> None:
         self.symbol = symbol.lower()
         self.ws_base_url = ws_base_url.rstrip("/")
         self.vol = vol or EwmaVolEstimator()
         self.history_sec = float(history_sec)
         self.reconnect_delay_sec = float(reconnect_delay_sec)
+        # Set by the engine so a new tick can react the instant a message
+        # lands, instead of waiting out a fixed poll interval.
+        self._wake = wake
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._last: Optional[Tuple[float, float, float, float]] = None  # ts, mid, bid, ask
@@ -174,3 +178,5 @@ class BinanceFeed:
                 cutoff = ts - self.history_sec
                 while self._samples and self._samples[0][0] < cutoff:
                     self._samples.popleft()
+        if self._wake is not None:
+            self._wake.set()
