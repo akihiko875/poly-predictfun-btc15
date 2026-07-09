@@ -1,8 +1,16 @@
+import time
 from decimal import Decimal
+from pathlib import Path
 
+import bot
+import live
+from binance_feed import FeedSnapshot
+from bot import OrderbookLevel, PredictOrderbook
 from live import MAX_SHARES, evaluate_taker_side, window_winner
 
 D = Decimal
+
+CONFIG = Path(__file__).resolve().parents[1] / "config.example.yaml"
 
 DEFAULTS = dict(
     fee_rate_bps=200,
@@ -155,3 +163,85 @@ def test_window_winner_tie_goes_down():
     assert window_winner(D("100000"), D("100001")) == "up"
     assert window_winner(D("100000"), D("99999")) == "down"
     assert window_winner(D("100000"), D("100000")) == "down"
+
+
+# --- both-sides guard (engine-level) -------------------------------------------
+
+
+class _StubFeed:
+    last_error = ""
+
+    def __init__(self, snap):
+        self._snap = snap
+
+    def snapshot(self):
+        return self._snap
+
+
+def _make_engine():
+    """Minimal dry-run engine wired so _decide() can run without any network."""
+    cfg = bot.load_config(CONFIG)
+    params = live.load_live_params(CONFIG)
+    now = time.time()
+    # Price well below the window open with tiny vol -> p_up ~= 0, so DOWN is the
+    # strongly favoured side; the model computes p_up from these.
+    snap = FeedSnapshot(
+        ts=now, mid=99.0, bid=98.99, ask=99.01,
+        sigma_per_sqrt_sec=1e-4, vol_ready=True, vol_return_count=100, tick_count=100,
+    )
+    engine = live.LiveEngine(
+        cfg=cfg, params=params, feed=_StubFeed(snap), public_client=None, submit_enabled=False
+    )
+    events = []
+    engine.log = events.append  # capture instead of printing/writing files
+    engine._captured = events
+
+    st = engine.state
+    st.market = {"id": "1"}
+    st.market_id = "1"
+    st.up_token, st.down_token = "utok", "dtok"
+    st.start_price = D("100")
+    st.window_end_ms = int(now * 1000) + 600_000  # 10 min left
+    st.fee_rate_bps = 200
+    st.book_ts = now
+    # Up book: up ask expensive (up won't fire); up bid high so the derived
+    # down ask = 1 - up_bid is cheap (down fires big).
+    st.book = PredictOrderbook(
+        market_id="1",
+        bids=[OrderbookLevel(price=D("0.95"), size=D("100"))],
+        asks=[OrderbookLevel(price=D("0.99"), size=D("100"))],
+        update_timestamp_ms=int(now * 1000),
+        last_price=D("0.5"),
+    )
+    return engine, now
+
+
+def _fired_outcomes(engine):
+    return [e["outcome"] for e in engine._captured if e.get("event_type") in ("order_intent", "order_submitted")]
+
+
+def test_favoured_side_fires_without_guard():
+    engine, now = _make_engine()
+    engine._decide(now, int(now * 1000))
+    assert _fired_outcomes(engine) == ["down"]
+    assert engine.state.window_sides == {"down"}
+    assert engine.state.orders_fired == 1
+
+
+def test_opposite_side_blocked_when_other_side_held():
+    engine, now = _make_engine()
+    # Pretend we already bought the UP side of this window.
+    engine.state.window_sides.add("up")
+    engine._decide(now, int(now * 1000))
+    # DOWN would qualify on its own (previous test), but the guard must block it.
+    assert _fired_outcomes(engine) == []
+    assert engine.state.orders_fired == 0
+
+
+def test_same_side_still_allowed_to_scale():
+    engine, now = _make_engine()
+    # Already hold DOWN; scaling the same side is fine (only the opposite is blocked).
+    engine.state.window_sides.add("down")
+    engine._decide(now, int(now * 1000))
+    assert _fired_outcomes(engine) == ["down"]
+    assert engine.state.orders_fired == 1

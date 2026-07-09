@@ -27,7 +27,7 @@ import time
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 import yaml
 
@@ -245,6 +245,10 @@ class EngineState:
     daily_notional: Decimal = Decimal("0")
     day_key: str = ""
     cooldowns: Dict[str, float] = field(default_factory=dict)
+    # Outcomes ("up"/"down") already bought in the current window. Buying both
+    # sides of one window locks in a guaranteed loss (combined cost > 1.00 at
+    # settlement), so this blocks the opposite side once one is taken.
+    window_sides: Set[str] = field(default_factory=set)
     pending: List[PendingSettlement] = field(default_factory=list)
     paper_pnl: Decimal = Decimal("0")
     live_pnl: Decimal = Decimal("0")
@@ -427,6 +431,7 @@ class LiveEngine:
             state.book_attempt_ts = 0.0
             state.window_notional = Decimal("0")
             state.cooldowns.clear()
+            state.window_sides.clear()
             self.log(
                 {
                     "event_type": "market_switch",
@@ -542,6 +547,12 @@ class LiveEngine:
         self._last_p_up = p_up
 
         for outcome in ("up", "down"):
+            # Never buy both sides of the same window: once one side is taken,
+            # sniping the opposite side just buys a hedge at a combined premium
+            # (cost > 1.00), a guaranteed loss. Same side may still scale up.
+            opposite = "down" if outcome == "up" else "up"
+            if opposite in state.window_sides:
+                continue
             cooldown_at = state.cooldowns.get(outcome, 0.0)
             if now - cooldown_at < self.params.order_cooldown_sec:
                 continue
@@ -628,6 +639,8 @@ class LiveEngine:
         state.window_notional += decision.notional
         state.daily_notional += decision.notional
         state.cooldowns[decision.outcome] = now
+        # Mark this side taken so the opposite side is blocked for the window.
+        state.window_sides.add(decision.outcome)
         state.pending.append(
             PendingSettlement(
                 market_id=state.market_id,
