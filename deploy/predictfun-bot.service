@@ -1,0 +1,47 @@
+# systemd unit for the predict.fun BTC 15m model-taker bot.
+# Install: copied to /etc/systemd/system/ by deploy/setup.sh.
+#
+# Secrets never touch the disk: ExecStartPre fetches them from SSM Parameter
+# Store into /run/predictfun-bot/env (tmpfs), which systemd loads as
+# environment variables. bot.env_or_file_value() reads the environment first,
+# so no .env.local is needed on the server.
+#
+# Dry-run by default: EXTRA_ARGS in /etc/predictfun-bot/args is empty. Going
+# live requires setting EXTRA_ARGS=--submit there (and dry_run: false in
+# config.local.yaml) — the same double opt-in as running by hand.
+
+[Unit]
+Description=predict.fun BTC 15m model-taker bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=predictbot
+Group=predictbot
+WorkingDirectory=/opt/predictfun-bot/app
+RuntimeDirectory=predictfun-bot
+RuntimeDirectoryMode=0700
+ExecStartPre=/opt/predictfun-bot/app/deploy/fetch-secrets.sh
+EnvironmentFile=-/run/predictfun-bot/env
+EnvironmentFile=-/etc/predictfun-bot/args
+ExecStart=/opt/predictfun-bot/venv/bin/python live.py --config config.local.yaml $EXTRA_ARGS
+Restart=always
+RestartSec=5
+
+# SIGINT = KeyboardInterrupt: the engine logs engine_stop + engine_summary and
+# shuts the feeds down cleanly, exactly like Ctrl+C on a manual run.
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+# Hardening: the service can write its JSONL logs and nothing else.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/predictfun-bot/app/logs
+MemoryMax=512M
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

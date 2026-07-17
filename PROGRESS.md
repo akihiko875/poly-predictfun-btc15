@@ -158,6 +158,25 @@ subscription. Wire format was confirmed empirically before implementing:
 5. If funding increases, revisit `MAX_SHARES` / notional caps in `live.py` and
    the exposure caps above — they were sized for a small test balance.
 
+## Hosting: Tokyo EC2 deploy kit (2026-07-15)
+
+Measured facts driving the plan (via the sibling `../latency-probe` repo):
+- Both venues resolve to **AWS Tokyo (ap-northeast-1)** — Binance WS and
+  predict.fun WS. From the Fukuoka home connection: tcp median ~23ms; from a
+  Tokyo EC2 it would be ~1-3ms. us-east-1/eu-west-1 are ruled out (~150ms+).
+- In-process hot path was benchmarked (see `eeb13eb` instrumentation): model
+  math ~0.2us, edge eval ~5us, SDK order build+Kernel sign ~4ms median. So the
+  latency budget is network-dominated -> host placement matters, a Rust
+  rewrite currently would not (revisit only if live logs show FOK orders
+  losing races by single-digit ms; order events now log sign_ms/post_ms).
+
+`deploy/` contains the full kit: `RUNBOOK.md` (Japanese step-by-step),
+`setup.sh` (Ubuntu 24.04 bootstrap), `predictfun-bot.service` (systemd,
+SIGINT stop, dry-run by default, `EXTRA_ARGS=--submit` opt-in),
+`fetch-secrets.sh` (secrets from SSM Parameter Store into tmpfs at start; no
+.env.local on the server), and the three IAM policy/trust JSONs. Not yet
+provisioned — the user runs the runbook when ready to go 24/7.
+
 ## Local environment / commands
 
 ```powershell
