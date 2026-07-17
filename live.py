@@ -224,6 +224,12 @@ class PendingSettlement:
     submitted: bool
     settle_at_ms: int
     attempts: int = 0
+    # Entry context carried through to the settlement log line, so win rates
+    # can be sliced by entry timing (first vs second half of the window)
+    # without joining order events.
+    entry_remaining_sec: float = 0.0
+    entry_p_model: float = 0.0
+    entry_edge: str = ""
 
 
 @dataclass
@@ -662,6 +668,9 @@ class LiveEngine:
                 window_end_ms=state.window_end_ms or now_ms,
                 submitted=submitted,
                 settle_at_ms=(state.window_end_ms or now_ms) + int(self.params.settle_delay_sec * 1000),
+                entry_remaining_sec=round((state.window_end_ms - now_ms) / 1000.0, 1) if state.window_end_ms else 0.0,
+                entry_p_model=decision.p_model,
+                entry_edge=str(decision.edge),
             )
         )
 
@@ -753,6 +762,7 @@ class LiveEngine:
                 state.settled_wins += 1
             else:
                 state.settled_losses += 1
+            half_sec = self.cfg.target_minutes * 30  # half of the window, in seconds
             self.log(
                 {
                     "event_type": "settlement",
@@ -763,6 +773,10 @@ class LiveEngine:
                     "shares": str(item.shares),
                     "cost_per_share": str(item.cost_per_share),
                     "pnl": str(pnl),
+                    "entry_remaining_sec": item.entry_remaining_sec,
+                    "entry_phase": "first_half" if item.entry_remaining_sec > half_sec else "second_half",
+                    "entry_p_model": round(item.entry_p_model, 4),
+                    "entry_edge": item.entry_edge,
                     "mode": "live" if item.submitted else "paper",
                     "start_price": str(start_raw),
                     "end_price": str(end_raw),
