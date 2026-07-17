@@ -296,6 +296,10 @@ class LiveEngine:
         self._last_error_log = 0.0
         self._consecutive_errors = 0
         self._block_reason = "starting"
+        # Hot-path latency instrumentation: per-tick compute time (ms) since the
+        # last status emit, and sign/POST timing of the most recent submission.
+        self._tick_ms: List[float] = []
+        self._last_submit_timing: Optional[Dict[str, Any]] = None
 
     # -- logging ----------------------------------------------------------------
 
@@ -336,6 +340,7 @@ class LiveEngine:
             while True:
                 if duration_sec > 0 and time.time() - started >= duration_sec:
                     break
+                tick_t0 = time.perf_counter()
                 try:
                     self.tick()
                     self._consecutive_errors = 0
@@ -347,6 +352,10 @@ class LiveEngine:
                     if self._consecutive_errors >= 200:
                         self.log({"event_type": "engine_halt", "reason": "too_many_consecutive_errors"})
                         break
+                finally:
+                    self._tick_ms.append((time.perf_counter() - tick_t0) * 1000.0)
+                    if len(self._tick_ms) > 5000:  # bound memory between status emits
+                        del self._tick_ms[:2500]
                 # Sleep only until the next feed push (Binance mid or predict.fun
                 # book), not a fixed interval; decision_interval_sec is now just
                 # the idle-heartbeat ceiling for housekeeping (market refresh,
@@ -610,14 +619,17 @@ class LiveEngine:
 
         submitted = False
         if self.submit_enabled:
+            self._last_submit_timing = None
             try:
                 response = self._submit_order(token_id, decision.shares, ask_levels)
                 event["event_type"] = "order_submitted"
                 event["response"] = response
+                event["timing_ms"] = self._last_submit_timing
                 submitted = True
             except bot.PredictAPIError as exc:
                 event["event_type"] = "order_rejected"
                 event["error"] = str(exc)
+                event["timing_ms"] = self._last_submit_timing
                 self.log(event)
                 # Even a rejected sweep burns the moment; cool down briefly so we
                 # do not hammer the venue with the same stale signal.
@@ -659,6 +671,7 @@ class LiveEngine:
         market = self.state.market or {}
         # predict.fun only allows fill-or-kill on MARKET orders; the SDK builds
         # and (Kernel/ERC-1271 for a Predict Account) signs it.
+        sign_t0 = time.perf_counter()
         payload = pa.signed_market_order_payload(
             self.order_builder,
             market=market,
@@ -669,14 +682,23 @@ class LiveEngine:
             slippage_bps=self.params.order_slippage_bps,
             side="buy",
         )
+        sign_ms = (time.perf_counter() - sign_t0) * 1000.0
+        post_t0 = time.perf_counter()
         try:
-            return self.private.post_json("/v1/orders", payload)
-        except bot.PredictAPIError as exc:
-            if exc.status != 401:
-                raise
-            # JWT expired mid-session: re-authenticate once and retry.
-            self._reauthenticate()
-            return self.private.post_json("/v1/orders", payload)
+            try:
+                return self.private.post_json("/v1/orders", payload)
+            except bot.PredictAPIError as exc:
+                if exc.status != 401:
+                    raise
+                # JWT expired mid-session: re-authenticate once and retry.
+                self._reauthenticate()
+                return self.private.post_json("/v1/orders", payload)
+        finally:
+            # Recorded even on rejection so order_rejected events carry timing.
+            self._last_submit_timing = {
+                "sign_ms": round(sign_ms, 1),
+                "post_ms": round((time.perf_counter() - post_t0) * 1000.0, 1),
+            }
 
     def _reauthenticate(self) -> None:
         if self.signing_model == "predict_account" and self.account_config is not None:
@@ -761,6 +783,19 @@ class LiveEngine:
         state = self.state
         snap: Optional[FeedSnapshot] = getattr(self, "_last_snap", None)
         book = state.book
+        # Tick compute-time stats since the last status (p50/p95/max in ms).
+        # p50 is the pure decision loop; max includes ticks that did REST work
+        # (market refresh, settlement fetches).
+        tick_ms: Optional[Dict[str, Any]] = None
+        if self._tick_ms:
+            xs = sorted(self._tick_ms)
+            tick_ms = {
+                "n": len(xs),
+                "p50": round(xs[len(xs) // 2], 3),
+                "p95": round(xs[min(len(xs) - 1, int(len(xs) * 0.95))], 3),
+                "max": round(xs[-1], 3),
+            }
+            self._tick_ms.clear()
         up_ask = str(book.asks[0].price) if book and book.asks else None
         up_bid = str(book.bids[0].price) if book and book.bids else None
         self.log(
@@ -788,6 +823,7 @@ class LiveEngine:
                 "pending_settlements": len(state.pending),
                 "paper_pnl": str(state.paper_pnl),
                 "live_pnl": str(state.live_pnl),
+                "tick_ms": tick_ms,
                 "feed_error": self.feed.last_error or None,
             }
         )
