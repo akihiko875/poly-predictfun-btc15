@@ -64,6 +64,7 @@ class LiveParams:
     status_interval_sec: float
     min_edge: Decimal
     kelly_multiplier: Decimal
+    one_shot_per_window: bool
     bankroll: Decimal
     max_notional_per_order: Decimal
     max_notional_per_window: Decimal
@@ -100,6 +101,7 @@ def load_live_params(path: Path) -> LiveParams:
         status_interval_sec=float(live.get("status_interval_sec", 10.0)),
         min_edge=D(live.get("min_edge", "0.02")),
         kelly_multiplier=D(live.get("kelly_multiplier", "0.25")),
+        one_shot_per_window=bool(live.get("one_shot_per_window", False)),
         bankroll=D(live.get("bankroll", "50")),
         max_notional_per_order=D(live.get("max_notional_per_order", "5.00")),
         max_notional_per_window=D(live.get("max_notional_per_window", "20.00")),
@@ -561,10 +563,16 @@ class LiveEngine:
         )
         self._last_p_up = p_up
 
+        # One-shot mode: a single position per window, no scaling, no re-entry
+        # (ride it to settlement and leave the market alone afterwards).
+        if self.params.one_shot_per_window and state.window_sides:
+            return
+
         for outcome in ("up", "down"):
             # Never buy both sides of the same window: once one side is taken,
             # sniping the opposite side just buys a hedge at a combined premium
-            # (cost > 1.00), a guaranteed loss. Same side may still scale up.
+            # (cost > 1.00), a guaranteed loss. Same side may still scale up
+            # (unless one_shot_per_window blocked the window above).
             opposite = "down" if outcome == "up" else "up"
             if opposite in state.window_sides:
                 continue

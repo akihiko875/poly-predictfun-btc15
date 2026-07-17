@@ -245,3 +245,26 @@ def test_same_side_still_allowed_to_scale():
     engine._decide(now, int(now * 1000))
     assert _fired_outcomes(engine) == ["down"]
     assert engine.state.orders_fired == 1
+
+
+def test_one_shot_blocks_even_same_side():
+    import dataclasses
+
+    engine, now = _make_engine()
+    engine.params = dataclasses.replace(engine.params, one_shot_per_window=True)
+    # Already hold DOWN; in one-shot mode even same-side scaling must not fire.
+    engine.state.window_sides.add("down")
+    engine._decide(now, int(now * 1000))
+    assert _fired_outcomes(engine) == []
+    assert engine.state.orders_fired == 0
+
+
+def test_one_shot_still_fires_first_position():
+    import dataclasses
+
+    engine, now = _make_engine()
+    engine.params = dataclasses.replace(engine.params, one_shot_per_window=True)
+    # No position yet in this window: the first entry must still go through.
+    engine._decide(now, int(now * 1000))
+    assert _fired_outcomes(engine) == ["down"]
+    assert engine.state.window_sides == {"down"}
