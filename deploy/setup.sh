@@ -23,7 +23,17 @@ fi
 echo "== packages =="
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-apt-get install -yq python3-venv git awscli
+apt-get install -yq python3-venv git unzip
+
+# Ubuntu 24.04 dropped the awscli apt package; use the official v2 installer.
+# fetch-secrets.sh needs `aws` on the systemd default PATH (/usr/local/bin).
+if ! command -v aws &>/dev/null; then
+    ARCH=$(uname -m)  # x86_64 (t3) or aarch64 (t4g)
+    curl -sS "https://awscli.amazonaws.com/awscli-exe-linux-${ARCH}.zip" -o /tmp/awscliv2.zip
+    unzip -q -o /tmp/awscliv2.zip -d /tmp/awscli
+    /tmp/awscli/aws/install
+    rm -rf /tmp/awscliv2.zip /tmp/awscli
+fi
 
 echo "== service user =="
 id -u predictbot &>/dev/null || useradd --system --home "$BASE" --shell /usr/sbin/nologin predictbot
