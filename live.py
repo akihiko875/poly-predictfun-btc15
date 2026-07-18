@@ -181,7 +181,11 @@ def evaluate_taker_side(
 
     # Share-grid bounds: the venue floor is a ceiling (so notional clears
     # min_order_value even after gridding), while ask depth and budget floor.
-    min_shares = max(MIN_SHARES, (min_order_value / cost).quantize(CENT, rounding=ROUND_CEILING))
+    # The venue values an order as shares x PRICE, fees excluded — confirmed
+    # empirically from create_order_min_order_value_not_met rejections
+    # (1.18 x 0.76 = 0.897 rejected; 1.06 x 0.85 = 0.901 accepted). Dividing by
+    # all-in cost here undershot that check and got ~98% of sweeps bounced.
+    min_shares = max(MIN_SHARES, (min_order_value / ask).quantize(CENT, rounding=ROUND_CEILING))
     ask_cap_shares = min(ask_size, MAX_SHARES).quantize(CENT, rounding=ROUND_FLOOR)
     budget_cap_shares = (hard_notional_cap / cost).quantize(CENT, rounding=ROUND_FLOOR)
     if ask_cap_shares < min_shares or budget_cap_shares < min_shares:

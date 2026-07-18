@@ -110,9 +110,11 @@ def test_small_edge_bumps_up_to_min_order_value():
     # Kelly wants a sub-dollar bet, but the venue floor forces >= 0.90 USD.
     decision = evaluate(bankroll=D("1"), kelly_multiplier=D("0.01"), p_model=0.55)
     assert decision.fire
+    # The venue values the order as shares x price (fees excluded): the
+    # smallest 0.01-grid lot with 1.80 x 0.50 >= 0.90.
+    assert decision.shares == D("1.80")
+    assert decision.shares * D("0.50") >= D("0.90")
     assert decision.notional >= D("0.90")
-    # cost = 0.51; smallest 0.01-grid share lot clearing 0.90 is 1.77.
-    assert decision.shares == D("1.77")
 
 
 def test_thin_ask_cannot_meet_min_value_blocks():
