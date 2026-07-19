@@ -64,6 +64,7 @@ class LiveParams:
     status_interval_sec: float
     min_edge: Decimal
     kelly_multiplier: Decimal
+    conviction_floor: Decimal
     one_shot_per_window: bool
     bankroll: Decimal
     max_notional_per_order: Decimal
@@ -101,6 +102,7 @@ def load_live_params(path: Path) -> LiveParams:
         status_interval_sec=float(live.get("status_interval_sec", 10.0)),
         min_edge=D(live.get("min_edge", "0.02")),
         kelly_multiplier=D(live.get("kelly_multiplier", "0.25")),
+        conviction_floor=D(live.get("conviction_floor", "0")),
         one_shot_per_window=bool(live.get("one_shot_per_window", False)),
         bankroll=D(live.get("bankroll", "50")),
         max_notional_per_order=D(live.get("max_notional_per_order", "5.00")),
@@ -150,6 +152,7 @@ def evaluate_taker_side(
     remaining_window_notional: Decimal,
     remaining_daily_notional: Decimal,
     min_order_value: Decimal = Decimal("0.90"),
+    conviction_floor: Decimal = Decimal("0"),
 ) -> TakerDecision:
     """Decide whether to sweep one side's best ask, and at what size.
 
@@ -159,6 +162,11 @@ def evaluate_taker_side(
     for more than the level shows would just kill). Because predict.fun rejects
     orders under ~0.90 USD, a qualifying edge is bumped up to that floor when the
     hard caps and ask depth allow it, and skipped otherwise.
+
+    conviction_floor (0 = off) blocks the coin-flip zone: when set to c, only
+    fire if the bought side's p_model >= c or <= 1 - c (i.e. skip when
+    1 - c < p < c). Live data showed the 0.4-0.6 band -- cheap asks the model
+    barely favours -- losing heavily, so a 0.6 floor drops it.
     """
     if ask is None or ask_size is None or ask_size <= 0:
         return TakerDecision(outcome=outcome, fire=False, reason="no_ask", p_model=p_model)
@@ -166,6 +174,8 @@ def evaluate_taker_side(
         return TakerDecision(outcome=outcome, fire=False, reason="ask_out_of_range", p_model=p_model, ask=ask)
 
     p = D(f"{p_model:.6f}")
+    if conviction_floor > 0 and (Decimal("1") - conviction_floor) < p < conviction_floor:
+        return TakerDecision(outcome=outcome, fire=False, reason="below_conviction", p_model=p_model, ask=ask)
     fee_per_share = (D(fee_rate_bps) / D(10000)) * min(ask, Decimal("1") - ask)
     cost = ask + fee_per_share
     if cost >= 1:
@@ -598,6 +608,7 @@ class LiveEngine:
                 remaining_window_notional=self.params.max_notional_per_window - state.window_notional,
                 remaining_daily_notional=self.params.max_daily_notional - state.daily_notional,
                 min_order_value=self.params.min_order_value,
+                conviction_floor=self.params.conviction_floor,
             )
             if decision.fire:
                 self._fire(decision, now, now_ms)

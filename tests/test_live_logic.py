@@ -161,6 +161,31 @@ def test_down_side_uses_same_math():
     assert decision.edge == D("0.243")
 
 
+def test_conviction_floor_blocks_coinflip_zone():
+    # p=0.55 (bought side) is a strong edge at ask 0.35, but sits in the
+    # 0.4-0.6 dead zone, so a 0.6 floor must block it.
+    decision = evaluate(p_model=0.55, ask=D("0.35"), conviction_floor=D("0.6"))
+    assert not decision.fire
+    assert decision.reason == "below_conviction"
+
+
+def test_conviction_floor_allows_favourite():
+    decision = evaluate(p_model=0.62, ask=D("0.55"), conviction_floor=D("0.6"))
+    assert decision.fire
+
+
+def test_conviction_floor_allows_cheap_longshot():
+    # Buying the underdog (p=0.30) is allowed: it is outside the dead zone.
+    decision = evaluate(p_model=0.30, ask=D("0.20"), conviction_floor=D("0.6"))
+    assert decision.fire
+
+
+def test_conviction_floor_off_by_default():
+    # Default (0) leaves the coin-flip zone tradeable, as before.
+    decision = evaluate(p_model=0.55, ask=D("0.35"))
+    assert decision.fire
+
+
 def test_window_winner_tie_goes_down():
     assert window_winner(D("100000"), D("100001")) == "up"
     assert window_winner(D("100000"), D("99999")) == "down"
