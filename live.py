@@ -647,13 +647,43 @@ class LiveEngine:
         }
 
         submitted = False
+        fill_shares = decision.shares
+        fill_cost = decision.cost_per_share
         if self.submit_enabled:
             self._last_submit_timing = None
             try:
                 response = self._submit_order(token_id, decision.shares, ask_levels)
-                event["event_type"] = "order_submitted"
                 event["response"] = response
                 event["timing_ms"] = self._last_submit_timing
+                # POST success is NOT a fill: matching is asynchronous. Confirm
+                # before booking anything, or phantom fills poison the ledger,
+                # burn the one-shot bullet, and eat the daily budget.
+                fill_status, activity = self._confirm_fill(state.market_id)
+                event["fill_status"] = fill_status
+                if fill_status == "no_match":
+                    event["event_type"] = "order_no_match"
+                    self.log(event)
+                    # Lost the FOK race: no position, no exposure, and the
+                    # window's bullet is NOT spent. Cool down and re-arm.
+                    state.cooldowns[decision.outcome] = now
+                    return
+                event["event_type"] = "order_submitted"
+                if activity is not None:
+                    # Book venue truth: fees are charged in shares, so the
+                    # redeemable position is amountFilled - fee_shares, and the
+                    # cash stake is amountFilled x price.
+                    try:
+                        wei = Decimal(10) ** 18
+                        amount = Decimal(activity.get("amountFilled") or 0) / wei
+                        fee_sh = Decimal(((activity.get("order") or {}).get("fee") or {}).get("amount") or 0) / wei
+                        px = Decimal((activity.get("order") or {}).get("price") or 0) / wei
+                        if amount > 0 and px > 0 and amount > fee_sh:
+                            fill_shares = amount - fee_sh
+                            fill_cost = (amount * px) / fill_shares
+                            event["fill_shares_net"] = str(fill_shares)
+                            event["fill_cost_per_share"] = str(fill_cost)
+                    except (ArithmeticError, TypeError, ValueError):
+                        pass
                 submitted = True
             except bot.PredictAPIError as exc:
                 event["event_type"] = "order_rejected"
@@ -686,8 +716,8 @@ class LiveEngine:
             PendingSettlement(
                 market_id=state.market_id,
                 outcome=decision.outcome,
-                shares=decision.shares,
-                cost_per_share=decision.cost_per_share,
+                shares=fill_shares,
+                cost_per_share=fill_cost,
                 window_end_ms=state.window_end_ms or now_ms,
                 submitted=submitted,
                 settle_at_ms=(state.window_end_ms or now_ms) + int(self.params.settle_delay_sec * 1000),
@@ -696,6 +726,34 @@ class LiveEngine:
                 entry_edge=str(decision.edge),
             )
         )
+
+    def _confirm_fill(self, market_id: str) -> tuple[str, Optional[Dict[str, Any]]]:
+        """Resolve the async FOK match result for our order in market_id.
+
+        predict.fun returns POST /v1/orders success *before* matching; a killed
+        FOK surfaces only later as a NO_MARKET_MATCH activity entry. Treating
+        POST-OK as filled produced phantom positions (11 of 20 "fills" on
+        2026-07-19 never matched), so poll /v1/account/activity briefly and
+        return ("filled", entry) / ("no_match", entry) / ("unknown", None).
+        """
+        if self.private is None:
+            return "unknown", None
+        for delay in (0.8, 1.5, 3.0):
+            time.sleep(delay)
+            try:
+                payload = self.private.get_json("/v1/account/activity?limit=20")
+            except Exception:
+                continue
+            for entry in payload.get("data") or []:
+                if str((entry.get("market") or {}).get("id")) != str(market_id):
+                    continue
+                name = entry.get("name")
+                if name == "MATCH_SUCCESS":
+                    return "filled", entry
+                if name == "NO_MARKET_MATCH":
+                    return "no_match", entry
+                # CREATE only so far: matching still in flight; keep polling.
+        return "unknown", None
 
     def _submit_order(self, token_id: str, shares: Decimal, ask_levels: list) -> Dict[str, Any]:
         if self.private is None or self.order_builder is None:

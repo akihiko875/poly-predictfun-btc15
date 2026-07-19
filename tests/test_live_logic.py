@@ -161,6 +161,58 @@ def test_down_side_uses_same_math():
     assert decision.edge == D("0.243")
 
 
+# --- async fill confirmation (phantom-fill guard) ------------------------------
+
+
+def _arm_live_submit(engine):
+    """Make the engine live-mode with a stubbed order pipeline."""
+    engine.submit_enabled = True
+    engine._submit_order = lambda token_id, shares, ask_levels: {"success": True, "data": {"orderId": "1"}}
+    return engine
+
+
+def test_no_match_refunds_the_window():
+    engine, now = _make_engine()
+    _arm_live_submit(engine)
+    engine._confirm_fill = lambda market_id: ("no_match", {"name": "NO_MARKET_MATCH"})
+    engine._decide(now, int(now * 1000))
+    # Lost FOK race: nothing booked, bullet not spent, but cooldown set.
+    assert engine.state.orders_fired == 0
+    assert engine.state.window_sides == set()
+    assert engine.state.pending == []
+    assert engine.state.window_notional == D("0")
+    assert engine.state.cooldowns.get("down", 0) > 0
+    assert any(e.get("event_type") == "order_no_match" for e in engine._captured)
+
+
+def test_confirmed_fill_books_venue_truth():
+    engine, now = _make_engine()
+    _arm_live_submit(engine)
+    wei = 10 ** 18
+    engine._confirm_fill = lambda market_id: ("filled", {
+        "name": "MATCH_SUCCESS",
+        "amountFilled": str(3 * wei),
+        "order": {"fee": {"amount": str(int(0.06 * wei)), "type": "SHARES"}, "price": str(int(0.3 * wei))},
+    })
+    engine._decide(now, int(now * 1000))
+    assert engine.state.orders_fired == 1
+    assert engine.state.window_sides == {"down"}
+    item = engine.state.pending[0]
+    # 3.00 filled - 0.06 share fee = 2.94 redeemable; stake = 3.00 x 0.30 = 0.90.
+    assert item.shares == D("2.94")
+    assert abs(item.cost_per_share - D("0.90") / D("2.94")) < D("0.0001")
+
+
+def test_unknown_confirmation_books_conservatively():
+    engine, now = _make_engine()
+    _arm_live_submit(engine)
+    engine._confirm_fill = lambda market_id: ("unknown", None)
+    engine._decide(now, int(now * 1000))
+    # Can't verify: book it (caps err toward less subsequent size).
+    assert engine.state.orders_fired == 1
+    assert engine.state.pending[0].shares > 0
+
+
 def test_conviction_floor_blocks_coinflip_zone():
     # p=0.55 (bought side) is a strong edge at ask 0.35, but sits in the
     # 0.4-0.6 dead zone, so a 0.6 floor must block it.
