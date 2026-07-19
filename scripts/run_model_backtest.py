@@ -141,6 +141,97 @@ def build_sigma_series(
     return sigma_at
 
 
+class DriftEstimator:
+    """EWMA drift (mean) of 1-second log returns, reported per second.
+
+    Same downsampling / gap rules as EwmaVolEstimator so both see identical
+    samples. Motivation: live trading showed the pre-window trend direction
+    won 59% of windows, i.e. the zero-drift model's "memoryless at the window
+    boundary" assumption leaks edge to makers who carry momentum information
+    across the boundary. mu_per_sec() is None until min_samples accumulate.
+    """
+
+    def __init__(
+        self,
+        *,
+        half_life_sec: float,
+        sample_interval_sec: float = 1.0,
+        min_samples: int = 60,
+        max_gap_sec: float = 30.0,
+    ) -> None:
+        self.half_life_sec = float(half_life_sec)
+        self.sample_interval_sec = float(sample_interval_sec)
+        self.min_samples = int(min_samples)
+        self.max_gap_sec = float(max_gap_sec)
+        self._last_ts: Optional[float] = None
+        self._last_price: Optional[float] = None
+        self._mu: Optional[float] = None
+        self._count = 0
+
+    def update(self, ts_sec: float, price: float) -> None:
+        if price <= 0.0:
+            return
+        if self._last_ts is None:
+            self._last_ts, self._last_price = ts_sec, price
+            return
+        dt = ts_sec - self._last_ts
+        if dt < self.sample_interval_sec:
+            return
+        if dt > self.max_gap_sec:
+            self._last_ts, self._last_price = ts_sec, price
+            return
+        mu_obs = math.log(price / self._last_price) / dt
+        alpha = 1.0 - 0.5 ** (dt / self.half_life_sec)
+        self._mu = mu_obs if self._mu is None else self._mu + alpha * (mu_obs - self._mu)
+        self._last_ts, self._last_price = ts_sec, price
+        self._count += 1
+
+    def mu_per_sec(self) -> Optional[float]:
+        if self._mu is None or self._count < self.min_samples:
+            return None
+        return self._mu
+
+
+# (name, ewma half-life sec, persistence horizon cap sec or None = full tau).
+# The cap variant tests "trend persists ~5 min, not the whole window".
+DRIFT_VARIANTS = [
+    ("hl120", 120.0, None),
+    ("hl300", 300.0, None),
+    ("hl600", 600.0, None),
+    ("hl300cap300", 300.0, 300.0),
+]
+
+
+def build_series(
+    closes: Dict[int, float], params: Dict[str, float]
+) -> tuple[Dict[int, Optional[float]], Dict[str, Dict[int, Optional[float]]]]:
+    """One causal pass: per-second sigma plus per-variant drift estimates."""
+    vol = EwmaVolEstimator(
+        half_life_sec=params["vol_half_life_sec"],
+        sample_interval_sec=params["vol_sample_interval_sec"],
+        min_samples=int(params["vol_min_samples"]),
+        sigma_floor_per_sqrt_sec=params["sigma_floor_per_sqrt_sec"],
+    )
+    drifts = {
+        name: DriftEstimator(
+            half_life_sec=hl,
+            sample_interval_sec=params["vol_sample_interval_sec"],
+            min_samples=int(params["vol_min_samples"]),
+        )
+        for name, hl, _cap in DRIFT_VARIANTS
+    }
+    sigma_at: Dict[int, Optional[float]] = {}
+    mu_at: Dict[str, Dict[int, Optional[float]]] = {name: {} for name in drifts}
+    for sec in sorted(closes):
+        px = closes[sec]
+        vol.update(float(sec), px)
+        sigma_at[sec] = vol.sigma_per_sqrt_sec()
+        for name, drift in drifts.items():
+            drift.update(float(sec), px)
+            mu_at[name][sec] = drift.mu_per_sec()
+    return sigma_at, mu_at
+
+
 def price_at(closes: Dict[int, float], sec: int, grace: int = 5) -> Optional[float]:
     for delta in range(0, grace + 1):
         if sec + delta in closes:
@@ -154,10 +245,18 @@ def replay(
     closes: Dict[int, float],
     sigma_at: Dict[int, Optional[float]],
     checkpoints_elapsed: List[int],
+    mu_at: Optional[Dict[str, Dict[int, Optional[float]]]] = None,
 ) -> List[Dict]:
-    """One record per (window, checkpoint) with model prob and realised outcome."""
+    """One record per (window, checkpoint) with model prob and realised outcome.
+
+    When mu_at is given, each record also carries p_drift[variant] =
+    Phi((ln(S/S0) + mu * h) / (sigma * sqrt(tau))) with h = min(tau, cap);
+    records where any drift variant is still warming up are skipped so every
+    comparison is on the identical (paired) sample.
+    """
     if not closes:
         return []
+    caps = {name: cap for name, _hl, cap in DRIFT_VARIANTS}
     secs = sorted(closes)
     first, last = secs[0], secs[-1]
     records: List[Dict] = []
@@ -180,17 +279,33 @@ def replay(
             if px is None or sigma is None:
                 continue
             p_up = prob_close_above_open(px, s_start, sigma, float(remaining))
-            records.append(
-                {
-                    "window_start": w_start,
-                    "elapsed": elapsed,
-                    "remaining": remaining,
-                    "p_up": p_up,
-                    "outcome_up": outcome_up,
-                    "sigma": sigma,
-                    "move_bps": (px - s_start) / s_start * 1e4,
-                }
-            )
+            record = {
+                "window_start": w_start,
+                "elapsed": elapsed,
+                "remaining": remaining,
+                "p_up": p_up,
+                "outcome_up": outcome_up,
+                "sigma": sigma,
+                "move_bps": (px - s_start) / s_start * 1e4,
+            }
+            if mu_at is not None:
+                delta = math.log(px / s_start)
+                denom = sigma * math.sqrt(remaining)
+                p_drift: Dict[str, float] = {}
+                ok = True
+                for name, series in mu_at.items():
+                    mu = series.get(ts)
+                    if mu is None:
+                        ok = False
+                        break
+                    cap = caps.get(name)
+                    horizon = min(float(remaining), cap) if cap else float(remaining)
+                    z = (delta + mu * horizon) / denom
+                    p_drift[name] = 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+                if not ok:
+                    continue
+                record["p_drift"] = p_drift
+            records.append(record)
         w_start += WINDOW_SEC
     return records
 
@@ -274,6 +389,77 @@ def summarize(records: List[Dict], min_edge: float, fire_min_p: float) -> Dict:
             "avg_pnl_per_fire": (pnl / fires) if fires else None,
         },
     }
+
+
+def drift_ab_report(records: List[Dict]) -> Dict:
+    """Paired A/B of zero-drift vs each drift variant, focused on the mid band.
+
+    The live failure mode was: zero-drift p in (0.4, 0.6) [no information] while
+    the market priced the pre-window trend. So beyond overall Brier, measure
+    whether each drift model extracts real direction *inside that band*:
+    among mid-band records where the drift model leans up (>=0.55) or down
+    (<=0.45), report the realised up-rate.
+    """
+    recs = [r for r in records if r.get("p_drift")]
+    if not recs:
+        return {}
+    mid = [r for r in recs if 0.4 < r["p_up"] < 0.6]
+
+    def brier(rs, key=None, name=None):
+        if not rs:
+            return None
+        total = 0.0
+        for r in rs:
+            p = r["p_up"] if key is None else r["p_drift"][name]
+            total += (p - (1.0 if r["outcome_up"] else 0.0)) ** 2
+        return total / len(rs)
+
+    out: Dict[str, Dict] = {
+        "n_paired": len(recs),
+        "n_mid_band": len(mid),
+        "zero": {
+            "brier_all": brier(recs),
+            "brier_mid": brier(mid),
+            "mid_realized_up_rate": (sum(1 for r in mid if r["outcome_up"]) / len(mid)) if mid else None,
+        },
+        "variants": {},
+    }
+    for name, _hl, _cap in DRIFT_VARIANTS:
+        lean_up = [r for r in mid if r["p_drift"][name] >= 0.55]
+        lean_dn = [r for r in mid if r["p_drift"][name] <= 0.45]
+        out["variants"][name] = {
+            "brier_all": brier(recs, key="d", name=name),
+            "brier_mid": brier(mid, key="d", name=name),
+            "mid_lean_up": {
+                "n": len(lean_up),
+                "realized_up_rate": (sum(1 for r in lean_up if r["outcome_up"]) / len(lean_up)) if lean_up else None,
+            },
+            "mid_lean_down": {
+                "n": len(lean_dn),
+                "realized_up_rate": (sum(1 for r in lean_dn if r["outcome_up"]) / len(lean_dn)) if lean_dn else None,
+            },
+        }
+    return out
+
+
+def print_drift_ab(ab: Dict) -> None:
+    if not ab:
+        return
+    print("=" * 68)
+    print("  DRIFT MODEL A/B  (same paired samples; mid band = zero-drift p 0.4-0.6)")
+    print("=" * 68)
+    z = ab["zero"]
+    print(f"  paired samples : {ab['n_paired']}   mid-band: {ab['n_mid_band']}"
+          f"  (realised up-rate in mid band: {fmt(z['mid_realized_up_rate'],3)})")
+    print(f"  {'model':<14}{'brier_all':>11}{'brier_mid':>11}{'mid lean-up: n, up%':>22}{'mid lean-dn: n, up%':>22}")
+    print(f"  {'zero-drift':<14}{fmt(z['brier_all'])!s:>11}{fmt(z['brier_mid'])!s:>11}{'(no direction in band)':>22}{'':>22}")
+    for name, v in ab["variants"].items():
+        lu, ld = v["mid_lean_up"], v["mid_lean_down"]
+        lu_s = f"{lu['n']:4d}, {fmt(lu['realized_up_rate'],3)}"
+        ld_s = f"{ld['n']:4d}, {fmt(ld['realized_up_rate'],3)}"
+        print(f"  {name:<14}{fmt(v['brier_all'])!s:>11}{fmt(v['brier_mid'])!s:>11}{lu_s:>22}{ld_s:>22}")
+    print("  (a useful drift model: lean-up realised up-rate >> 0.5 >> lean-down)")
+    print("=" * 68)
 
 
 # --- reporting -----------------------------------------------------------------
@@ -376,8 +562,8 @@ def main() -> int:
         "vol_min_samples": args.vol_min_samples,
         "sigma_floor_per_sqrt_sec": args.sigma_floor_per_sqrt_sec,
     }
-    sigma_at = build_sigma_series(closes, vol_params)
-    records = replay(closes, sigma_at, checkpoints)
+    sigma_at, mu_at = build_series(closes, vol_params)
+    records = replay(closes, sigma_at, checkpoints, mu_at=mu_at)
     if not records:
         print("No records produced (vol never warmed up?).", file=sys.stderr)
         return 1
@@ -400,6 +586,8 @@ def main() -> int:
     }
 
     print_report(summary, calib, by_remaining, meta)
+    ab = drift_ab_report(records)
+    print_drift_ab(ab)
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -412,6 +600,7 @@ def main() -> int:
                 "summary": summary,
                 "calibration": calib,
                 "by_remaining": {str(k): v for k, v in by_remaining.items()},
+                "drift_ab": ab,
             },
             ensure_ascii=False,
             indent=2,
