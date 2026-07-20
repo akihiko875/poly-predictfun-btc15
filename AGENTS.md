@@ -80,6 +80,31 @@ Full detail is in the docs — **read them, don't re-derive**:
   (billing off). Deploy kit + runbook in `deploy/` (`RUNBOOK.md`). Secrets in
   SSM Parameter Store `/predictfun-bot/*`.
 - **Backtest:** `scripts/run_model_backtest.py` (Binance public data only).
+
+### Reaching the EC2 & analyzing logs (works only from the user's local PC)
+
+The SSH key, AWS credentials, and whitelisted home IP are machine-local (not in
+git), so this works only when the assistant runs on the user's PC. The public IP
+is **dynamic (no Elastic IP) — it changes on every stop/start; fetch it, never
+hardcode:**
+
+```
+aws ec2 describe-instances --region ap-northeast-1 --instance-ids i-0c548ae06cf59e0e8 \
+  --query "Reservations[].Instances[].PublicIpAddress" --output text
+ssh -i predictfun-bot-key.pem ubuntu@<IP>
+```
+
+Bot logs live on the box at `/opt/predictfun-bot/app/logs/live_*.jsonl` and are
+**gitignored — never on GitHub.** Analyze them on the box, or pull them down:
+
+```
+scp -i predictfun-bot-key.pem "ubuntu@<IP>:/opt/predictfun-bot/app/logs/live_*.jsonl" logs/
+python scripts/analyze_ask_fate.py logs/live_*.jsonl
+```
+
+If SSH is refused, the home IP changed — update the SG rule (RUNBOOK §4). Start /
+stop the box with `aws ec2 start-instances|stop-instances --region ap-northeast-1
+--instance-ids i-0c548ae06cf59e0e8`.
 - **Venue quirks:** FOK is MARKET-only; min order value ~$0.90 (checked as
   shares × price, fees excluded); fees are charged in **shares**; resolution =
   Chainlink = Binance book mid; custody is a Kernel smart wallet (Predict
