@@ -9,15 +9,21 @@ History lives in `git log` and `RESULTS.md`.
 ## Current state — updated 2026-07-21 (by Claude)
 
 - **Tests:** `python -m pytest -q` → **75 passing**.
-- **Tokyo EC2: RUNNING** (started 2026-07-21; billing on). IP is dynamic — fetch
-  it, don't hardcode (see `AGENTS.md` → Reaching the EC2). SSH reachable from the
-  user's PC (home IP matches the SG).
+- **Tokyo EC2: STOPPED** (billing off). It was briefly started 2026-07-21 to
+  confirm reachability, then stopped again. Starting it assigns a **new** public
+  IP (dynamic — fetch it, see `AGENTS.md` → Reaching the EC2).
 - **⚠ The code ON the EC2 is stale** — it predates the ask-fate instrumentation
   (`eae2b00`). Redeploy latest `main` (RUNBOOK §6) before it can log `ask_fate`.
 - **No live trading** (dry-run only; `--submit` is the user's call).
 - **Strategy standing:** the *speed thesis is reopened* (see `AGENTS.md` → Key
   decisions). Instrumentation exists but **no `ask_fate` data collected yet** —
   that is the gating unknown.
+
+## Handoff note (2026-07-21)
+
+The user has assigned the **next action below to Codex** (both assistants run
+locally in VS Code on the same PC, so Codex has full EC2 access). Whoever picks
+it up: `start-instances` first (box is stopped), then deploy latest `main`.
 
 ## Next action (do this next)
 
