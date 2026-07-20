@@ -6,33 +6,38 @@ History lives in `git log` and `RESULTS.md`.
 
 ---
 
-## Current state — updated 2026-07-21 (by Claude)
+## Current state — updated 2026-07-21 (by Codex)
 
-- **Tests:** `python -m pytest -q` → **75 passing**.
-- **Tokyo EC2: STOPPED** (billing off). It was briefly started 2026-07-21 to
-  confirm reachability, then stopped again. Starting it assigns a **new** public
-  IP (dynamic — fetch it, see `AGENTS.md` → Reaching the EC2).
-- **⚠ The code ON the EC2 is stale** — it predates the ask-fate instrumentation
-  (`eae2b00`). Redeploy latest `main` (RUNBOOK §6) before it can log `ask_fate`.
-- **No live trading** (dry-run only; `--submit` is the user's call).
+- **Tests:** `python -m pytest -q` → **75 passing locally and on EC2**.
+- **Tokyo EC2: RUNNING**, application commit `e30f2a7` deployed. `predictfun-bot`
+  is active in **dry-run** (`EXTRA_ARGS=`; no `--submit`). The old server value
+  was `EXTRA_ARGS=--submit`, but it was cleared before the service was started.
+- **No live trading.** Leave this dry-run running for a few days to collect the
+  gating sample; the EC2 incurs normal t3.micro/EBS charges while running.
 - **Strategy standing:** the *speed thesis is reopened* (see `AGENTS.md` → Key
-  decisions). Instrumentation exists but **no `ask_fate` data collected yet** —
-  that is the gating unknown.
+  decisions). Ask-fate instrumentation is now confirmed live. The first probe
+  was `consumed` (`first_trade_ms=664.0`, `gone_ms=1363.7`, edge `0.296401`,
+  not oversized), but **n=1 is not evidence**; the fate mix remains unknown.
 
 ## Handoff note (2026-07-21)
 
-The user has assigned the **next action below to Codex** (both assistants run
-locally in VS Code on the same PC, so Codex has full EC2 access). Whoever picks
-it up: `start-instances` first (box is stopped), then deploy latest `main`.
+Codex started the stopped box, redeployed latest `main`, ran the full tests on
+the box, started the service safely in dry-run, and verified healthy feeds:
+`book_source=ws`, `book_ws_connected=true`, `vol_ready=true`, feed age below one
+second, and decision-loop p50 around 0.06–0.09 ms. The analyzer also completed
+successfully on the first event.
 
 ## Next action (do this next)
 
-Collect `ask_fate` data to size how much of the missed-trade edge speed can win:
+Finish collecting `ask_fate` data and size how much of the missed-trade edge
+speed can win:
 
-1. Start the Tokyo EC2 and deploy the latest `main` (see `deploy/RUNBOOK.md`).
-2. Run `live.py` in **dry-run** (NO `--submit`) for a few days so it logs
-   `ask_fate` events. **No funds at risk.**
-3. Run `python scripts/analyze_ask_fate.py logs/live_*.jsonl` and read the
+1. Leave the current dry-run service running for about three days (target at
+   least 100 probes if signals are frequent enough).
+2. Check `systemctl is-active predictfun-bot` and confirm new `ask_fate` rows
+   continue to appear in `/opt/predictfun-bot/app/logs/live_*.jsonl`.
+3. Run `python scripts/analyze_ask_fate.py logs/live_*.jsonl` on EC2, or pull
+   the logs locally as described in `AGENTS.md`, and read the
    consumed-vs-cancelled split + survival curve.
 4. **Decision gate:** high `consumed` + fast competitor times ⇒ Rust/colocation
    is worth it; high `cancelled` ⇒ the missed edge is a mirage; high `survived`
