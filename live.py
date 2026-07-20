@@ -34,7 +34,7 @@ import yaml
 import bot
 import predict_account as pa
 from binance_feed import BinanceFeed, FeedSnapshot
-from predict_ws import PredictOrderbookFeed
+from predict_ws import PredictOrderbookFeed, TradeEvent
 from model import EwmaVolEstimator, prob_close_above_open
 from bot import CENT, D
 
@@ -78,6 +78,9 @@ class LiveParams:
     max_book_age_sec: float
     settle_delay_sec: float
     log_dir: str
+    # How long an ask-fate probe follows a targeted ask after a fire signal
+    # before declaring it "survived" (see AskFateTracker).
+    ask_fate_track_sec: float = 15.0
 
 
 def load_live_params(path: Path) -> LiveParams:
@@ -116,6 +119,7 @@ def load_live_params(path: Path) -> LiveParams:
         max_book_age_sec=float(live.get("max_book_age_sec", 3.0)),
         settle_delay_sec=float(live.get("settle_delay_sec", 20.0)),
         log_dir=str(live.get("log_dir", "logs")),
+        ask_fate_track_sec=float(live.get("ask_fate_track_sec", 15.0)),
     )
 
 
@@ -227,6 +231,147 @@ def window_winner(start_price: Decimal, end_price: Decimal) -> str:
     return "up" if end_price > start_price else "down"
 
 
+# --- ask-fate instrumentation -----------------------------------------------------
+#
+# The 2026-07 live run lost 39% of its FOK snipes (NO_MARKET_MATCH), and the
+# venue-activity counterfactual says those missed windows were the *profitable*
+# pool (+10.2 vs -4.4 on fills). Whether speed can capture them depends on HOW
+# each targeted ask died: consumed by a faster competitor (a race we could win)
+# or cancelled by its maker (no trade ever existed). There is no public trades
+# REST endpoint, so the only way to measure this is to watch each targeted ask
+# in real time: on every fire signal a probe records the level, then follows
+# the pushed book and the predictTrades feed until the level is gone (or
+# `track_sec` elapses). `gone_ms` is the ask's lifetime after our signal — the
+# survival curve over many probes IS the fill-probability-vs-latency curve.
+
+
+@dataclass
+class AskFateProbe:
+    market_id: str
+    outcome: str
+    outcome_index: int          # venue outcomes[].indexSet for this side
+    target_price: Decimal       # the ask we wanted, in this side's units
+    initial_available: Decimal  # visible size at <= target_price at t0
+    requested_shares: Decimal
+    cost_per_share: str
+    t0: float
+    entry_p_model: float
+    entry_edge: str
+    entry_remaining_sec: float
+    mode: str                   # dry_run | live_no_match
+    consumed: Decimal = Decimal("0")  # taker buys at <= target since t0
+    trades_seen: int = 0
+    first_trade_ms: Optional[float] = None
+    gone_ms: Optional[float] = None
+
+
+class AskFateTracker:
+    """Follows targeted asks after a fire signal and classifies how they died.
+
+    Pure bookkeeping (no I/O): the engine feeds it side books and TradeEvents
+    each tick; it returns finished `ask_fate` log events. Fate values:
+      consumed  - competitors traded >= the size we wanted: a pure speed loss
+      partial   - some traded, the rest vanished untraded
+      cancelled - level vanished with zero trades: unwinnable at any speed
+      survived  - still standing after track_sec: any latency would have filled
+      truncated - window rolled before the verdict (gone_ms may still be set)
+    """
+
+    def __init__(self, track_sec: float = 15.0, gone_grace_sec: float = 1.5) -> None:
+        # After the level disappears, keep collecting trades briefly: the book
+        # snapshot showing the removal often lands before the trade print does.
+        self.track_sec = track_sec
+        self.gone_grace_sec = gone_grace_sec
+        self.probes: List[AskFateProbe] = []
+
+    def add(self, probe: AskFateProbe) -> None:
+        self.probes.append(probe)
+
+    def update(
+        self,
+        now: float,
+        market_id: str,
+        side_books: Dict[str, Optional[bot.PredictOrderbook]],
+        trades: List[TradeEvent],
+    ) -> List[Dict[str, Any]]:
+        finished: List[Dict[str, Any]] = []
+        keep: List[AskFateProbe] = []
+        for probe in self.probes:
+            if probe.market_id == market_id:
+                self._apply_trades(probe, trades)
+                book = side_books.get(probe.outcome)
+                if book is not None and probe.gone_ms is None:
+                    available = sum(
+                        (level.size for level in book.asks if level.price <= probe.target_price),
+                        Decimal("0"),
+                    )
+                    if available < MIN_SHARES:
+                        probe.gone_ms = (now - probe.t0) * 1000.0
+            age = now - probe.t0
+            grace_over = probe.gone_ms is not None and age >= probe.gone_ms / 1000.0 + self.gone_grace_sec
+            if grace_over or age >= self.track_sec:
+                finished.append(self._event(probe, truncated=False))
+            else:
+                keep.append(probe)
+        self.probes = keep
+        return finished
+
+    def flush_market(self, market_id: str, now: float) -> List[Dict[str, Any]]:
+        """Finalize probes for a market we are leaving (window rollover)."""
+        finished = [self._event(p, truncated=True) for p in self.probes if p.market_id == market_id]
+        self.probes = [p for p in self.probes if p.market_id != market_id]
+        return finished
+
+    @staticmethod
+    def _apply_trades(probe: AskFateProbe, trades: List[TradeEvent]) -> None:
+        for trade in trades:
+            # A taker BUY of our outcome at (or better than) our price is the
+            # liquidity we wanted being eaten by someone faster. Sells and the
+            # other outcome touch the bid side of this book, never our ask.
+            if trade.side != "Bid" or trade.outcome_index != probe.outcome_index:
+                continue
+            if trade.recv_ts < probe.t0 or trade.price > probe.target_price:
+                continue
+            probe.consumed += trade.fill
+            probe.trades_seen += 1
+            ms = (trade.recv_ts - probe.t0) * 1000.0
+            if probe.first_trade_ms is None or ms < probe.first_trade_ms:
+                probe.first_trade_ms = ms
+
+    def _event(self, probe: AskFateProbe, *, truncated: bool) -> Dict[str, Any]:
+        if probe.gone_ms is None:
+            fate = "truncated" if truncated else "survived"
+        elif probe.trades_seen == 0:
+            fate = "cancelled"
+        elif probe.consumed >= min(probe.requested_shares, probe.initial_available):
+            fate = "consumed"
+        else:
+            fate = "partial"
+        return {
+            "event_type": "ask_fate",
+            "mode": probe.mode,
+            "market_id": probe.market_id,
+            "outcome": probe.outcome,
+            "target_price": str(probe.target_price),
+            "initial_available": str(probe.initial_available),
+            "requested_shares": str(probe.requested_shares),
+            "cost_per_share": probe.cost_per_share,
+            # FOK asks for all-or-nothing: requesting more than the visible
+            # ladder holds can never fill, whatever our latency.
+            "fok_oversize": probe.requested_shares > probe.initial_available,
+            "fate": fate,
+            "gone_ms": round(probe.gone_ms, 1) if probe.gone_ms is not None else None,
+            "consumed": str(probe.consumed),
+            "trades_seen": probe.trades_seen,
+            "first_trade_ms": round(probe.first_trade_ms, 1) if probe.first_trade_ms is not None else None,
+            "entry_p_model": round(probe.entry_p_model, 6),
+            "entry_edge": probe.entry_edge,
+            "entry_remaining_sec": probe.entry_remaining_sec,
+            "track_sec": self.track_sec,
+            "truncated": truncated,
+        }
+
+
 # --- live engine ------------------------------------------------------------------
 
 
@@ -322,6 +467,10 @@ class LiveEngine:
         # last status emit, and sign/POST timing of the most recent submission.
         self._tick_ms: List[float] = []
         self._last_submit_timing: Optional[Dict[str, Any]] = None
+        # Ask-fate probes: follow each targeted ask after a fire signal to
+        # learn whether it was consumed by a competitor or cancelled.
+        self._fate = AskFateTracker(track_sec=params.ask_fate_track_sec)
+        self._trades_cursor = 0
 
     # -- logging ----------------------------------------------------------------
 
@@ -408,6 +557,7 @@ class LiveEngine:
         self._refresh_market(now, now_ms)
         self._resolve_start_price(now_ms)
         self._poll_book(now)
+        self._update_ask_fates(now)
         self._decide(now, now_ms)
         self._emit_status()
 
@@ -436,12 +586,14 @@ class LiveEngine:
         if selected is None:
             if state.market is not None:
                 self.log({"event_type": "no_active_market"})
+            self._flush_ask_fates(state.market_id, now)
             state.market = None
             state.market_id = ""
             return
 
         market_id = str(selected.get("id"))
         if market_id != state.market_id:
+            self._flush_ask_fates(state.market_id, now)
             start_ms, end_ms, window_source = bot.parse_predict_market_window(selected)
             if self.book_feed is not None:
                 try:
@@ -538,6 +690,62 @@ class LiveEngine:
             state.book_source = "rest"
         except Exception as exc:
             self._log_error("orderbook_error", exc, market_id=state.market_id)
+
+    # -- ask-fate probes ---------------------------------------------------------
+
+    def _update_ask_fates(self, now: float) -> None:
+        state = self.state
+        trades: List[TradeEvent] = []
+        if self.book_feed is not None and state.market_id:
+            trades, self._trades_cursor = self.book_feed.trades_since(state.market_id, self._trades_cursor)
+        if not self._fate.probes:
+            return
+        side_books: Dict[str, Optional[bot.PredictOrderbook]] = {"up": None, "down": None}
+        if state.book is not None:
+            side_books["up"] = bot.target_book_for_outcome(state.book, "up")
+            side_books["down"] = bot.target_book_for_outcome(state.book, "down")
+        for event in self._fate.update(now, state.market_id, side_books, trades):
+            self.log(event)
+
+    def _flush_ask_fates(self, market_id: str, now: float) -> None:
+        if not market_id:
+            return
+        for event in self._fate.flush_market(market_id, now):
+            self.log(event)
+
+    def _outcome_index(self, outcome: str) -> int:
+        # predictTrades taker.outcomeIndex matches outcomes[].indexSet
+        # (observed: 1 = Up, 2 = Down); fall back to that convention.
+        try:
+            entry = bot.predict_outcome_entry(self.state.market or {}, outcome)
+            return int(entry.get("indexSet") or 0) or (1 if outcome == "up" else 2)
+        except (ValueError, TypeError):
+            return 1 if outcome == "up" else 2
+
+    def _add_ask_fate_probe(self, decision: TakerDecision, ask_levels: list, now: float, now_ms: int, mode: str) -> None:
+        state = self.state
+        if decision.ask is None or decision.shares is None:
+            return
+        initial_available = sum(
+            (size for price, size in ask_levels if price <= decision.ask),
+            Decimal("0"),
+        )
+        self._fate.add(
+            AskFateProbe(
+                market_id=state.market_id,
+                outcome=decision.outcome,
+                outcome_index=self._outcome_index(decision.outcome),
+                target_price=decision.ask,
+                initial_available=initial_available,
+                requested_shares=decision.shares,
+                cost_per_share=str(decision.cost_per_share),
+                t0=now,
+                entry_p_model=decision.p_model,
+                entry_edge=str(decision.edge),
+                entry_remaining_sec=round((state.window_end_ms - now_ms) / 1000.0, 1) if state.window_end_ms else 0.0,
+                mode=mode,
+            )
+        )
 
     # -- decision ----------------------------------------------------------------
 
@@ -665,6 +873,9 @@ class LiveEngine:
                     self.log(event)
                     # Lost the FOK race: no position, no exposure, and the
                     # window's bullet is NOT spent. Cool down and re-arm.
+                    # Probe the ask we just lost: t0 is the fire time, so the
+                    # winning competitor's print (if any) lands in the probe.
+                    self._add_ask_fate_probe(decision, ask_levels, now, now_ms, "live_no_match")
                     state.cooldowns[decision.outcome] = now
                     return
                 event["event_type"] = "order_submitted"
@@ -702,6 +913,10 @@ class LiveEngine:
                 return
 
         self.log(event)
+        if not self.submit_enabled:
+            # Dry-run never takes the ask, so its natural lifetime from t0 is
+            # exactly the window a real order would have had to land in.
+            self._add_ask_fate_probe(decision, ask_levels, now, now_ms, "dry_run")
         # Track exposure for both dry-run (paper) and live fills. A killed FOK
         # would overstate live exposure slightly, but erring toward *less*
         # subsequent size is the safe direction; the JSONL response field keeps

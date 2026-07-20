@@ -347,3 +347,131 @@ def test_one_shot_still_fires_first_position():
     engine._decide(now, int(now * 1000))
     assert _fired_outcomes(engine) == ["down"]
     assert engine.state.window_sides == {"down"}
+
+
+# --- ask-fate tracker ----------------------------------------------------------
+
+from live import AskFateProbe, AskFateTracker
+from predict_ws import TradeEvent
+
+
+def _probe(now, **over):
+    kw = dict(
+        market_id="1", outcome="up", outcome_index=1,
+        target_price=D("0.5"), initial_available=D("10"),
+        requested_shares=D("5"), cost_per_share="0.51",
+        t0=now, entry_p_model=0.6, entry_edge="0.09",
+        entry_remaining_sec=300.0, mode="dry_run",
+    )
+    kw.update(over)
+    return AskFateProbe(**kw)
+
+
+def _side_book(asks):
+    return PredictOrderbook(
+        market_id="1", bids=[],
+        asks=[OrderbookLevel(price=p, size=s) for p, s in asks],
+        update_timestamp_ms=0, last_price=None,
+    )
+
+
+def _trade(recv_ts, **over):
+    kw = dict(
+        seq=1, recv_ts=recv_ts, ts_ms=0, market_id=1,
+        outcome_index=1, side="Bid", price=D("0.5"), fill=D("5"),
+    )
+    kw.update(over)
+    return TradeEvent(**kw)
+
+
+def test_ask_fate_consumed_by_competitor():
+    now = 1000.0
+    tr = AskFateTracker(track_sec=15.0)
+    tr.add(_probe(now))
+    # A competitor eats the full 5 shares we wanted while the level still shows.
+    assert tr.update(now + 0.1, "1", {"up": _side_book([(D("0.5"), D("10"))])}, [_trade(now + 0.1)]) == []
+    # Next book snapshot shows the level gone.
+    assert tr.update(now + 0.2, "1", {"up": _side_book([(D("0.6"), D("10"))])}, []) == []
+    # Past the grace window the verdict is emitted.
+    events = tr.update(now + 2.0, "1", {"up": _side_book([(D("0.6"), D("10"))])}, [])
+    assert len(events) == 1
+    ev = events[0]
+    assert ev["fate"] == "consumed"
+    assert ev["trades_seen"] == 1
+    assert ev["first_trade_ms"] == 100.0
+    assert ev["gone_ms"] == 200.0
+
+
+def test_ask_fate_cancelled_with_no_trades():
+    now = 1000.0
+    tr = AskFateTracker(track_sec=15.0)
+    tr.add(_probe(now))
+    # Level vanishes with zero prints: the maker pulled it -> unwinnable.
+    tr.update(now + 0.2, "1", {"up": _side_book([])}, [])
+    events = tr.update(now + 2.0, "1", {"up": _side_book([])}, [])
+    assert events[0]["fate"] == "cancelled"
+    assert events[0]["trades_seen"] == 0
+
+
+def test_ask_fate_survived_beyond_track_window():
+    now = 1000.0
+    tr = AskFateTracker(track_sec=1.0)
+    tr.add(_probe(now))
+    tr.update(now + 0.5, "1", {"up": _side_book([(D("0.5"), D("10"))])}, [])
+    events = tr.update(now + 1.1, "1", {"up": _side_book([(D("0.5"), D("10"))])}, [])
+    # Still standing after track_sec: any latency inside the window would fill.
+    assert events[0]["fate"] == "survived"
+    assert events[0]["gone_ms"] is None
+
+
+def test_ask_fate_partial_fill():
+    now = 1000.0
+    tr = AskFateTracker(track_sec=15.0)
+    tr.add(_probe(now, initial_available=D("10"), requested_shares=D("5")))
+    tr.update(now + 0.1, "1", {"up": _side_book([(D("0.5"), D("10"))])}, [_trade(now + 0.1, fill=D("2"))])
+    tr.update(now + 0.2, "1", {"up": _side_book([])}, [])
+    events = tr.update(now + 2.0, "1", {"up": _side_book([])}, [])
+    # Some traded (2) but less than we wanted (5), and the rest vanished.
+    assert events[0]["fate"] == "partial"
+
+
+def test_ask_fate_ignores_other_side_and_wrong_direction():
+    now = 1000.0
+    tr = AskFateTracker(track_sec=15.0)
+    tr.add(_probe(now))  # outcome_index=1, target 0.5
+    noise = [
+        _trade(now + 0.1, outcome_index=2, fill=D("5")),   # other outcome
+        _trade(now + 0.1, side="Ask", fill=D("5")),         # a sell, not our ask
+        _trade(now + 0.1, price=D("0.6"), fill=D("5")),     # worse than our price
+        _trade(now - 0.1, fill=D("5")),                     # before our signal
+    ]
+    tr.update(now + 0.1, "1", {"up": _side_book([(D("0.5"), D("10"))])}, noise)
+    tr.update(now + 0.2, "1", {"up": _side_book([])}, [])
+    events = tr.update(now + 2.0, "1", {"up": _side_book([])}, [])
+    # None of the noise counts, so a vanished level reads as cancelled.
+    assert events[0]["fate"] == "cancelled"
+    assert events[0]["consumed"] == "0"
+
+
+def test_ask_fate_fok_oversize_flagged_and_flush_truncates():
+    now = 1000.0
+    tr = AskFateTracker(track_sec=15.0)
+    tr.add(_probe(now, requested_shares=D("20"), initial_available=D("10")))
+    # Window rolls before a verdict: flush emits a truncated record, but the
+    # structural "asked for more than was visible" flag is still usable.
+    events = tr.flush_market("1", now + 1.0)
+    assert events[0]["truncated"] is True
+    assert events[0]["fate"] == "truncated"
+    assert events[0]["fok_oversize"] is True
+
+
+def test_engine_dry_run_fire_registers_probe():
+    engine, now = _make_engine()
+    engine._decide(now, int(now * 1000))
+    # The dry-run fire on the DOWN side should have armed exactly one probe.
+    assert len(engine._fate.probes) == 1
+    probe = engine._fate.probes[0]
+    assert probe.outcome == "down"
+    assert probe.mode == "dry_run"
+    # No outcomes[] in the stub market -> falls back to Down = index 2.
+    assert probe.outcome_index == 2
