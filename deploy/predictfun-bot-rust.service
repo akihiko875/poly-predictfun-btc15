@@ -1,0 +1,46 @@
+# systemd unit for the **Rust** engine (dry-run only).
+#
+# Deliberately a separate unit from predictfun-bot.service so the two engines
+# can be swapped — or run side by side for a latency comparison — and so
+# rolling back is `systemctl stop predictfun-bot-rust && systemctl start
+# predictfun-bot`.
+#
+# No secrets are fetched here beyond the API key: this binary has no
+# order-submission path (see rust/README.md), so it cannot place orders and
+# needs no signing key. That is why EOA_PRIVATE_KEY is absent below.
+
+[Unit]
+Description=predict.fun BTC 15m model-taker bot (Rust engine, dry-run)
+After=network-online.target
+Wants=network-online.target
+# Never let both engines drive the same account at once.
+Conflicts=predictfun-bot.service
+
+[Service]
+Type=simple
+User=predictbot
+Group=predictbot
+WorkingDirectory=/opt/predictfun-bot/app
+RuntimeDirectory=predictfun-bot-rust
+RuntimeDirectoryMode=0700
+Environment=SSM_KEYS=PREDICT_API_KEY
+ExecStartPre=/opt/predictfun-bot/app/deploy/fetch-secrets.sh
+EnvironmentFile=-/run/predictfun-bot-rust/env
+ExecStart=/opt/predictfun-bot/bin/predictfun-bot --config config.local.yaml
+Restart=always
+RestartSec=5
+
+# SIGINT so the engine logs its summary and closes feeds like a manual Ctrl+C.
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/predictfun-bot/app/logs
+MemoryMax=512M
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

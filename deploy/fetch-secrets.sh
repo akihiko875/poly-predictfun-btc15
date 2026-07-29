@@ -9,6 +9,10 @@ set -euo pipefail
 REGION="${AWS_REGION:-ap-northeast-1}"
 PREFIX="${SSM_PREFIX:-/predictfun-bot}"
 OUT="${RUNTIME_DIRECTORY:-/run/predictfun-bot}/env"
+# Which parameters this service actually needs. The Rust engine cannot submit
+# orders, so its unit sets SSM_KEYS=PREDICT_API_KEY and the signing key is
+# never materialised for it.
+KEYS="${SSM_KEYS:-PREDICT_API_KEY EOA_PRIVATE_KEY}"
 
 get() {
     aws ssm get-parameter \
@@ -20,7 +24,7 @@ get() {
 }
 
 umask 077
-{
-    echo "PREDICT_API_KEY=$(get PREDICT_API_KEY)"
-    echo "EOA_PRIVATE_KEY=$(get EOA_PRIVATE_KEY)"
-} > "$OUT"
+: > "$OUT"
+for key in $KEYS; do
+    echo "$key=$(get "$key")" >> "$OUT"
+done
