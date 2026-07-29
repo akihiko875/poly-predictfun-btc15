@@ -17,3 +17,6 @@ data/*.jsonl
 data/*.csv
 config.local*.yaml
 config.live*.yaml
+
+# Rust build output
+rust/target/

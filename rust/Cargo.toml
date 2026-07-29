@@ -1,0 +1,49 @@
+[package]
+name = "predictfun-bot"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+
+[[bin]]
+name = "predictfun-bot"
+path = "src/main.rs"
+required-features = ["live"]
+
+[[bin]]
+name = "parity"
+path = "src/bin/parity.rs"
+
+[features]
+# The pricing/sizing core builds with zero I/O deps, so it can be tested
+# anywhere (incl. a Windows box without MinGW/MSVC). `live` adds the runtime.
+default = ["live"]
+live = ["dep:tokio", "dep:tokio-tungstenite", "dep:futures-util", "dep:reqwest", "dep:chrono"]
+
+[dependencies]
+# Async runtime + WebSocket feeds (Binance bookTicker, predict.fun orderbook).
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"], optional = true }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"], optional = true }
+futures-util = { version = "0.3", optional = true }
+
+# Venue REST (market discovery, settlement prices) + JSON.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+
+# Exact money math: the venue rejects orders on cent boundaries, so the sizing
+# path must not use binary floats (mirrors Python's Decimal).
+rust_decimal = "1"
+rust_decimal_macros = "1"
+
+chrono = { version = "0.4", optional = true }
+anyhow = "1"
+
+# musl-derived erf: matches CPython's math.erf to well under the 1e-6 the
+# decision path rounds to, so Rust and Python agree on every probability.
+libm = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
