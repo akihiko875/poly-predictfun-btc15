@@ -6,7 +6,28 @@ History lives in `git log` and `RESULTS.md`.
 
 ---
 
-## Current state — updated 2026-07-21 (by Codex)
+## Current state — updated 2026-07-30 (by Claude)
+
+- **Rust port landed** (`4a111fb`): `rust/` implements feeds → model → decision
+  → JSONL, reads the *same* `config.local.yaml`, **dry-run only** (`--submit`
+  errors out; Kernel/ERC-1271 signing stays in Python). Verified by a
+  6,942-case differential test vs the Python decision core —
+  `python scripts/check_rust_parity.py` → **0 mismatches**. Re-run it after any
+  `decision.rs` change. 44 Rust tests + 75 Python tests pass.
+  Windows build quirks (non-ASCII repo path, MinGW) are in `rust/README.md`.
+- **Ask-fate gate: ANSWERED (n=847).** `consumed 37.2%` (speed-winnable),
+  `cancelled 53.2%` (mirage — maker pulled), `survived 9.4%`, `fok_oversize 0%`.
+  Competitor first-trade p50 **276 ms** vs our decision loop ~0.1 ms and POST
+  ~70–110 ms; survival at 80/120 ms act-latency is 87%/77%. Big-edge asks
+  (≥0.10) are 48% consumed / 51% cancelled / 1.4% survived — the juicy ones are
+  all races or mirages. **Read:** the RESULTS.md counterfactual (+10.2 USDT of
+  missed edge) is roughly half mirage, and our latency is not the binding
+  constraint — the venue's own POST + async matching is. Rust does not change
+  that arithmetic; it was built because the user asked for it.
+- **EC2 was left RUNNING** with the Python dry-run collecting `ask_fate`
+  (`13.231.129.215` at time of writing; IP is dynamic). Nothing live.
+
+## Previous state — 2026-07-21 (by Codex)
 
 - **Tests:** `python -m pytest -q` → **75 passing locally and on EC2**.
 - **Tokyo EC2: RUNNING**, application commit `e30f2a7` deployed. `predictfun-bot`
@@ -29,19 +50,21 @@ successfully on the first event.
 
 ## Next action (do this next)
 
-Finish collecting `ask_fate` data and size how much of the missed-trade edge
-speed can win:
+The ask-fate gate is answered, so pick a direction rather than collecting more:
 
-1. Leave the current dry-run service running for about three days (target at
-   least 100 probes if signals are frequent enough).
-2. Check `systemctl is-active predictfun-bot` and confirm new `ask_fate` rows
-   continue to appear in `/opt/predictfun-bot/app/logs/live_*.jsonl`.
-3. Run `python scripts/analyze_ask_fate.py logs/live_*.jsonl` on EC2, or pull
-   the logs locally as described in `AGENTS.md`, and read the
-   consumed-vs-cancelled split + survival curve.
-4. **Decision gate:** high `consumed` + fast competitor times ⇒ Rust/colocation
-   is worth it; high `cancelled` ⇒ the missed edge is a mirage; high `survived`
-   ⇒ fix wake/act latency; high `fok_oversize` ⇒ fix order sizing, not speed.
+1. **Decide whether to keep paying for the EC2.** It is running a dry-run that
+   has already produced its verdict (847 probes). Stop the instance unless a
+   new experiment needs it: `aws ec2 stop-instances --region ap-northeast-1
+   --instance-ids i-0c548ae06cf59e0e8`.
+2. **If Rust is to run for real**, the missing piece is the order path: port
+   Kernel/ERC-1271 signing (alloy/ethers-rs) and the async fill confirmation
+   (`MATCH_SUCCESS` / `NO_MARKET_MATCH` in `/v1/account/activity`), then
+   validate against a single minimum-lot order before anything larger. Until
+   then the Rust binary cannot trade and the Python bot remains the live path.
+3. **If the strategy is to be revived**, note that the edge question is still
+   open and unfavourable: RESULTS.md records −6.5 USDT over the live run with
+   no proven edge, and the fate mix says half the "missed" edge never existed.
+   Something other than latency has to change.
 
 ## Watch-outs
 
